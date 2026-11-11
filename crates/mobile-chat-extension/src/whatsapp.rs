@@ -87,6 +87,9 @@ impl Host for AppState {
                 entries: data
                     .entries
                     .iter()
+                    // A streamed entry is mutable. Do not advance the outbound
+                    // watermark beyond it until the provider commits its text.
+                    .take_while(|entry| entry.kind != "stream")
                     .map(|entry| entry_view(&data, entry))
                     .collect(),
             })
@@ -151,16 +154,37 @@ fn phase_label(phase: &Phase) -> String {
 }
 
 fn entry_view(data: &Conversation, entry: &Entry) -> EntryView {
+    let approval = entry.question.as_ref().is_some_and(|question| {
+        question
+            .native
+            .as_ref()
+            .is_some_and(|native| native.approval)
+    });
     EntryView {
         id: entry.id.clone(),
-        kind: entry.kind.clone(),
-        body: entry.body.clone(),
+        kind: if approval {
+            "reply".into()
+        } else {
+            entry.kind.clone()
+        },
+        body: if approval {
+            format!(
+                "{}\n\nOpen Mobile Chat to approve or deny this request.",
+                entry.body
+            )
+        } else {
+            entry.body.clone()
+        },
         role: entry.role.clone(),
         agent_name: data.agent.name.clone(),
-        question: entry.question.as_ref().map(|question| QuestionView {
-            options: question.options.clone(),
-            status: question_status(&question.status),
-        }),
+        question: entry
+            .question
+            .as_ref()
+            .filter(|_| !approval)
+            .map(|question| QuestionView {
+                options: question.options.clone(),
+                status: question_status(&question.status),
+            }),
     }
 }
 
@@ -406,9 +430,9 @@ pub(crate) async fn start(state: Arc<AppState>) -> Result<Option<Arc<Whatsapp>>>
     match &whatsapp.inner {
         Some(inner) => whatsapp.ensure_pairing(inner).await?,
         None => {
-            let _ = whatsapp
+            whatsapp
                 .status
-                .send(status_payload(whatsapp.bridge.state(), None));
+                .send_replace(status_payload(whatsapp.bridge.state(), None));
         }
     }
     Ok(Some(whatsapp))
@@ -455,7 +479,7 @@ impl Whatsapp {
         let status = self.status.clone();
         slot.pump = Some(tokio::spawn(async move {
             loop {
-                let _ = status.send(status_payload(
+                status.send_replace(status_payload(
                     &State::Unpaired,
                     Some(&snapshots.borrow_and_update()),
                 ));
@@ -510,7 +534,7 @@ impl Whatsapp {
             }
         }
         let payload = status_payload(&State::Unpaired, None);
-        let _ = self.status.send(payload.clone());
+        self.status.send_replace(payload.clone());
         Ok(payload)
     }
 
@@ -648,7 +672,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(AppState {
             token: "token".into(),
-            config: config::Config::default(),
+            config: toml::from_str(
+                "[agent.claude]\ntransport = 'terminal'\n[agent.codex]\ntransport = 'terminal'\n",
+            )
+            .unwrap(),
             cs: Arc::new(Cs::for_test(dir.path().join("cs"))),
             store: crate::store::Store::new(dir.path().join("data")).unwrap(),
             address: "127.0.0.1:1234".parse().unwrap(),
@@ -666,6 +693,7 @@ mod tests {
                 "create".into(),
                 "codex".into(),
                 "Fix the build".into(),
+                None,
                 BrowserContext {
                     window_id: Some("window".into()),
                     tab_id: None,
@@ -851,6 +879,15 @@ mod tests {
             .recv()
             .await
             .expect("the subscription observes the tenant update");
+    }
+
+    #[tokio::test]
+    async fn disabled_status_is_available_before_the_first_browser_subscribes() {
+        let fixture = fixture().await;
+        let whatsapp = start(fixture.state).await.unwrap().unwrap();
+        let expected = status_payload(&State::Disabled, None);
+        assert_eq!(whatsapp.status(), expected);
+        assert_eq!(*whatsapp.subscribe().borrow(), expected);
     }
 
     #[test]

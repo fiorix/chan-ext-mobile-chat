@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a self-contained Chan extension release archive."""
+"""Assemble the Chan extension binary, adapters, and dependency manifest."""
 
 from __future__ import annotations
 
@@ -38,7 +38,8 @@ TARGETS = {
 }
 
 # Everything the installer expects to find, relative to the payload root.
-PAYLOAD_FILES = ("mobile-chat.toml", "licenses/LICENSE-APACHE")
+ADAPTER_FILES = ("bridge.mjs", "common.mjs", "claude.mjs", "codex.mjs", "package.json", "package-lock.json")
+PAYLOAD_FILES = ("mobile-chat.toml", "licenses/LICENSE-APACHE", *(f"adapters/{name}" for name in ADAPTER_FILES))
 
 
 def workspace_version(repo_root: Path) -> str:
@@ -87,6 +88,8 @@ def build_layout(repo_root: Path, binary: Path, target: Target, stage: Path) -> 
         payload / "mobile-chat.toml",
     )
     copy_file(repo_root / "LICENSE-APACHE", payload / "licenses/LICENSE-APACHE")
+    for name in ADAPTER_FILES:
+        copy_file(repo_root / "adapters" / name, payload / "adapters" / name)
     return payload
 
 

@@ -4,6 +4,25 @@ This file records notable development history and design decisions. Reference do
 
 ## Unreleased
 
+## 2026-11-11
+
+### v0.4.0
+
+Release structured Claude and Codex sessions, persisted model selection, Chan control access from agent tools, and the opt-in WhatsApp bridge. Include Chan's v2 keyboard relay and current devserver socket discovery. Structured sessions require Unix and Node 22 or later; Windows and existing terminal conversations retain the terminal adapter.
+
+### Structured agent sessions
+
+- Add provider model catalogs, a picker for new conversations, and persisted model switching between turns for Claude and Codex.
+- Give structured agents the serving window's Chan control context so `cs` and `chan shell` work from provider tools.
+
+Use Codex app-server and the Claude Agent SDK for new Unix Claude/Codex conversations. Stream replies, display native questions and explicit tool approval cards, interrupt turns, and resume retained provider sessions after stopping. Own and stop each conversation's process group; deduplicate browser retries and never replay uncertain messages or approvals. Retain the terminal adapter for existing histories and other agents. Package the Node bridge and pinned Claude SDK dependency alongside the binary.
+
+Handle both blocking Codex input requests and asynchronous question events. Cancel through the provider before tearing down the adapter so detached shell commands stop too. Verify both providers in an sdme Chan devserver with real browser tests, including native approvals, reconnect, interruption, resume, and stopping active tools.
+
+### Devserver compatibility
+
+Discover Chan's private `/tmp/chan-control-<uid>/` socket directory when no usable runtime directory is configured, restoring agent launch on current devservers. Retain WhatsApp status while no browser is subscribed so the first connection receives a status object instead of `null`. Add a browser flow for an unpatched devserver, including manual conversation reopening.
+
 ### WhatsApp bridge
 
 Add an opt-in WhatsApp bridge as a second surface next to the chat iframe. Enabling `[whatsapp] enabled = true` in `mobile-chat.toml` pairs the extension to a WhatsApp account as a linked device; pairing is driven over the control socket, and the pushed status payload carries the QR code as inline SVG, raw string, and a `wa.me` deep link alongside the linked jid and any error. The bridge rebuilds the connection against the same session store when the server runs out of QR refs, and `whatsapp_unpair` deletes the linked-device session.

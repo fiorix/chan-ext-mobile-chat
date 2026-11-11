@@ -98,6 +98,8 @@ pub(crate) struct AgentRun {
     pub session_id: Option<String>,
     #[serde(default)]
     pub accepts_input: bool,
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +116,18 @@ pub(crate) struct Question {
     pub options: Vec<String>,
     pub status: QuestionStatus,
     pub answer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeQuestion>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NativeQuestion {
+    pub request_id: String,
+    pub question_id: String,
+    #[serde(default)]
+    pub approval: bool,
+    #[serde(default)]
+    pub multi_select: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,11 +202,31 @@ pub(crate) struct Receipt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ModelChoice {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+pub(crate) fn check_model(model: &str) -> Result<()> {
+    if model.is_empty()
+        || model.len() > 200
+        || model.chars().any(char::is_whitespace)
+        || model.chars().any(char::is_control)
+    {
+        bail!("Invalid model identifier.");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Conversation {
     pub version: u32,
     pub id: String,
     pub title: String,
     pub agent: Agent,
+    #[serde(default)]
+    pub models: Vec<ModelChoice>,
     pub created_at: u64,
     pub updated_at: u64,
     pub revision: u64,
@@ -204,6 +238,17 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
+    pub(crate) fn can_set_model(&self) -> bool {
+        self.agent.transport.structured()
+            && self.run.phase == Phase::Ready
+            && self.run.accepts_input
+            && !self
+                .entries
+                .iter()
+                .any(|e| matches!(e.delivery, Some(Delivery::Saved | Delivery::Sending)))
+            && self.pending_questions() == 0
+    }
+
     pub(crate) fn receipt(&self, id: &str, fingerprint: &str) -> Result<Option<Value>> {
         if !valid_id(id) {
             bail!("Invalid request ID.");
@@ -294,6 +339,13 @@ impl Conversation {
             "revision": self.revision, "view_revision": self.view_revision,
             "view": self.view, "phase": self.run.phase, "detail": self.run.detail,
             "handle": self.run.handle, "queue_depth": self.run.queue_depth,
+            "structured": self.agent.transport.structured(),
+            "model": self.agent.model, "models": self.models,
+            "can_set_model": self.can_set_model(),
+            "can_resume": self.agent.transport.structured() && self.run.phase.ended()
+                && self.run.session_id.is_some() && self.run.workspace.is_some(),
+            "can_interrupt": self.agent.transport.structured()
+                && matches!(self.run.phase, Phase::Working | Phase::Waiting),
             "can_connect": self.run.phase == Phase::Connecting && self.run.bootstrap == Delivery::Saved
                 && self.run.session_id.is_some(),
             "pending_questions": self.pending_questions(),

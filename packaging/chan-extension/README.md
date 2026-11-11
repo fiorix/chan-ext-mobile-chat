@@ -6,6 +6,13 @@ Each platform archive uses one layout:
 mobile-chat/
   mobile-chat-extension[.exe]
   mobile-chat.toml
+  adapters/
+    bridge.mjs
+    common.mjs
+    claude.mjs
+    codex.mjs
+    package.json
+    package-lock.json
   licenses/LICENSE-APACHE
 ```
 
@@ -16,3 +23,5 @@ Tagged releases publish `mobile-chat-linux-x86_64.tar.gz`, `mobile-chat-linux-aa
 `scripts/package-chan-extension.py` assembles the archives. Every entry is stamped with the HEAD commit time and normalized ownership, so packaging the same commit twice produces byte-identical archives. `scripts/install-chan-extension.sh` builds and installs from a checkout instead, for development.
 
 The release installer detects the operating system and architecture, verifies the archive against `SHA256SUMS` before extracting anything, installs under `~/.local/lib/mobile-chat`, writes `~/.chan/extensions/mobile-chat.toml`, and leaves the Chan restart to the operator. Chan itself ships no Mobile Chat files.
+
+On Unix, the installer runs `npm ci` for the pinned Claude SDK when npm is available. Structured Claude/Codex sessions require Node 22 or later; Codex does not import the Claude SDK. Windows retains the terminal adapter.

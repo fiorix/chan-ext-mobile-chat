@@ -2,3 +2,4 @@
 **/*.rs.bk
 **/__pycache__/
 *.py[cod]
+/adapters/node_modules/

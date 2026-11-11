@@ -11,20 +11,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-/// The agents Chan knows a submit chord for (`SubmitAgent` in chan-shell),
-/// each paired with the flag that starts it without a permission gate.
-///
-/// A chord is the byte sequence that makes a prompt FIRE in that agent's
-/// compose box instead of sitting in it, so naming the right one is the
-/// difference between a message being answered and a message being ignored.
-///
-/// The flag answers the other half of the same problem. This extension's only
-/// reply channel is the Mobile Chat helper; an agent that stops at its own
-/// permission prompt never reaches it, and that prompt lives in a terminal
-/// nobody is looking at, so the session just goes quiet. `claude` gets
-/// `--permission-mode bypassPermissions` rather than
-/// `--dangerously-skip-permissions` because the latter opens a one-time
-/// consent screen that is exactly the kind of prompt this is meant to avoid.
+/// Terminal adapter launch defaults. Structured providers use native approval
+/// callbacks and do not inherit these bypass flags.
 const KNOWN_AGENTS: &[(&str, &str)] = &[
     ("claude", "--permission-mode bypassPermissions"),
     ("codex", "--dangerously-bypass-approvals-and-sandbox"),
@@ -66,6 +54,9 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentOverride {
+    /// Structured provider, or the existing terminal/helper adapter.
+    pub transport: Option<Transport>,
+    pub model: Option<String>,
     /// Append the chat brief as a positional CLI prompt. Defaults to true for
     /// Claude and Codex on Unix; other commands use explicit Connect chat.
     pub prompt_argument: Option<bool>,
@@ -74,9 +65,8 @@ pub struct AgentOverride {
     /// your login files, so an agent your shell rc puts on PATH needs an
     /// absolute path here.
     ///
-    /// Defaults to the roster name plus that agent's permission-bypass flag.
-    /// Naming a command replaces both halves. Without the flag, native
-    /// permission prompts remain available through Peek.
+    /// Structured providers default to the bare CLI name; terminal providers
+    /// retain their bypass flags. Naming a command replaces the whole launcher.
     pub command: Option<String>,
     /// Which submit chord to send. Becomes `CHAN_AGENT`, which is what pins
     /// Chan's chord selection when the command does not name a known agent.
@@ -107,6 +97,25 @@ pub struct Agent {
     pub submit_chord: String,
     #[serde(default)]
     pub prompt_argument: bool,
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    #[default]
+    Terminal,
+    Claude,
+    Codex,
+}
+
+impl Transport {
+    pub fn structured(self) -> bool {
+        self != Self::Terminal
+    }
 }
 
 /// WhatsApp bridge configuration, the `[whatsapp]` section of
@@ -298,12 +307,29 @@ impl Config {
             .into_iter()
             .map(|name| {
                 let over = self.agent.get(name);
+                let transport = over.and_then(|o| o.transport).unwrap_or(match name {
+                    "claude" if cfg!(unix) => Transport::Claude,
+                    "codex" if cfg!(unix) => Transport::Codex,
+                    _ => Transport::Terminal,
+                });
                 let command = over
                     .and_then(|o| o.command.as_deref())
                     .map(str::trim)
                     .filter(|c| !c.is_empty())
                     .map(str::to_string)
-                    .or_else(|| default_command(name))
+                    .or_else(|| {
+                        if transport.structured() {
+                            Some(
+                                match transport {
+                                    Transport::Claude => "claude",
+                                    _ => "codex",
+                                }
+                                .into(),
+                            )
+                        } else {
+                            default_command(name)
+                        }
+                    })
                     .unwrap_or_else(|| name.to_string());
                 let declared = over
                     .and_then(|o| o.submit_chord.as_deref())
@@ -312,6 +338,7 @@ impl Config {
                 let submit_chord = match declared {
                     Some(chord) => chord,
                     None if is_known_chord(name) => name,
+                    None if transport.structured() => "codex",
                     None => anyhow::bail!(
                         "agent {name:?} is not one of the known chords, so it needs \
                          a [agent.{name}] section with submit_chord = one of {}",
@@ -326,6 +353,8 @@ impl Config {
                     );
                 }
                 Ok(Agent {
+                    transport,
+                    model: over.and_then(|o| o.model.clone()),
                     name: name.to_string(),
                     command,
                     submit_chord: submit_chord.to_string(),
@@ -372,22 +401,38 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_name_becomes_its_own_chord_and_a_command_that_will_not_stop_to_ask() {
+    fn structured_defaults_use_native_approvals_without_bypass_flags() {
         let config = Config::default();
         let claude = config
             .roster()
             .into_iter()
             .find(|a| a.name == "claude")
             .unwrap();
-        assert_eq!(claude.command, "claude --permission-mode bypassPermissions");
+        assert_eq!(
+            claude.command,
+            if cfg!(unix) {
+                "claude"
+            } else {
+                "claude --permission-mode bypassPermissions"
+            }
+        );
+        assert_eq!(claude.transport.structured(), cfg!(unix));
         assert_eq!(claude.submit_chord, "claude");
     }
 
     #[test]
-    fn every_default_agent_launches_itself_with_a_bypass_flag() {
-        // A permission prompt is invisible from the chat tab, so an agent that
-        // can still raise one is an agent the phone cannot talk to.
-        for agent in Config::default().roster() {
+    fn terminal_defaults_retain_their_existing_flags() {
+        let mut config = Config::default();
+        for name in DEFAULT_AGENTS {
+            config.agent.insert(
+                (*name).into(),
+                AgentOverride {
+                    transport: Some(Transport::Terminal),
+                    ..AgentOverride::default()
+                },
+            );
+        }
+        for agent in config.roster() {
             let (program, flags) = agent
                 .command
                 .split_once(' ')
@@ -396,6 +441,26 @@ mod tests {
             assert!(flags.starts_with("--"), "{}: {flags:?}", agent.name);
             assert_eq!(agent.submit_chord, agent.name);
         }
+    }
+
+    #[test]
+    fn old_saved_agents_keep_the_terminal_transport() {
+        let agent: Agent =
+            serde_json::from_str(r#"{"name":"claude","command":"claude","submit_chord":"claude"}"#)
+                .unwrap();
+        assert_eq!(agent.transport, Transport::Terminal);
+    }
+
+    #[test]
+    fn a_custom_structured_name_does_not_need_a_chord() {
+        let config: Config = toml::from_str(
+            "agents = ['reviewer']\n[agent.reviewer]\ntransport = 'codex'\nmodel = 'test-model'\n",
+        )
+        .unwrap();
+        let agent = config.try_roster().unwrap().remove(0);
+        assert_eq!(agent.transport, Transport::Codex);
+        assert_eq!(agent.command, "codex");
+        assert_eq!(agent.model.as_deref(), Some("test-model"));
     }
 
     #[test]

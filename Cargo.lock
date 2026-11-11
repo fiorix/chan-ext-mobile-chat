@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-chat-extension"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1284,6 +1284,7 @@ dependencies = [
  "futures-util",
  "pulldown-cmark",
  "rand 0.9.5",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2480,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",

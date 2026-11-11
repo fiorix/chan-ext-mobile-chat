@@ -1,5 +1,29 @@
 # Mobile Chat implementation plan
 
+## Model selection
+
+Add provider model discovery, a model picker for new conversations, and a persisted next-turn model selection for idle structured sessions. Use the installed providers' catalogs; retain configured defaults and terminal behavior. Prepare the validated implementation for the authorized v0.4.0 release.
+
+- [x] Implement catalog discovery, persisted selection, and provider turn overrides.
+- [x] Add focused protocol/state tests and verify both real providers in the sdme browser.
+- [x] Run the repository gate, review, build, and install locally.
+
+The user also requested Chan control access from structured agents. Resolve socket, window, workspace, and library identity from the serving Chan instance, pass only that context to provider subprocesses, and verify real `cs` and `chan shell` commands from both agents. Preserve provider approval behavior and avoid inheriting the parent terminal's identity or credentials.
+
+Verified model discovery and selection, switching between turns, reload, retained context, and explicit resume with Claude Sonnet/Haiku and Codex GPT-6 Astra/GPT-6.1 Sol. Provider session logs confirm the actual model changed. Both providers ran `cs` and `chan shell` against their conversation's window. Mobile screenshots were inspected. The gate passed 158 Rust tests and 19 JavaScript tests. The release binary and adapters were installed locally and compared against the build. Restart Chan to load the new binary. Publication uses the v0.4.0 tag after release checks.
+
+## Structured sessions
+
+The accepted transport is Codex app-server plus the Claude Agent SDK. New Claude and Codex conversations use an owned subprocess with JSON events, explicit turn completion, native questions and approvals, interruption, and explicit session resume. Existing terminal conversations and other agents retain their current adapter. Browser disconnects do not end a session. Process failure never automatically replays a message or an approval.
+
+- [x] Implement adapters, persisted session identity, and lifecycle ownership.
+- [x] Expose native questions, approvals, interrupt, and resume in the existing chat UI.
+- [x] Package the Node bridge and pinned Claude SDK dependency; document configuration.
+- [x] Test deterministic failure/retry cases, then real Claude and Codex through the sdme Chan devserver and browser.
+- [x] Run the repository gate and review the local diff.
+
+Verified in `mobile-chat-test-20261111` with Chan 0.127.0, Claude 2.1.322 (Sonnet), Claude Agent SDK 0.3.322, and Codex 0.167.1. Both real browser flows passed native questions, approval denial without execution, approval after reconnect, interruption, stop/resume with retained context, and cancellation of a running shell command. The terminal browser regression passed manual reopen, drafts, 6 KiB messages, conversation isolation, and stopping. The gate passed 156 Rust tests and 18 JavaScript tests; package tests and the installer fixture passed for all four archive targets. Gateway and physical-phone behavior remain untested.
+
 Implement the user flow in [DESIGN.md](DESIGN.md). Keep the existing Rust binary, embedded browser assets, and `cs` control boundary. Build the extension work first; integrate the deferred Chan host changes separately.
 
 ## Work status

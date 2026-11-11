@@ -7,3 +7,9 @@ cd "$repo_root"
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+case "$(uname -s)" in
+    Linux | Darwin)
+        node --test adapters/tests/*.test.mjs scripts/tests/keyboard-relay.test.mjs
+        ;;
+esac

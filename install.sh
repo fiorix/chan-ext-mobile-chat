@@ -251,6 +251,16 @@ copy_atomic() {
 binary_path="$install_root/$executable_name"
 copy_atomic "$payload/$executable_name" "$binary_path" 0755
 copy_atomic "$payload/licenses/LICENSE-APACHE" "$install_root/licenses/LICENSE-APACHE" 0644
+if [[ -d "$payload/adapters" ]]; then
+    for adapter in "$payload/adapters/"*.mjs "$payload/adapters/"*.json; do
+        copy_atomic "$adapter" "$install_root/adapters/$(basename "$adapter")" 0644
+    done
+    if (( !windows )) && command -v npm >/dev/null 2>&1; then
+        npm ci --prefix "$install_root/adapters" --omit=dev --ignore-scripts --no-audit --no-fund
+    elif (( !windows )); then
+        printf 'Claude requires Node 22+ and npm ci --prefix %s/adapters --omit=dev --ignore-scripts\n' "$install_root" >&2
+    fi
+fi
 
 # Chan launches extensions with its own environment; a desktop app started
 # from Finder has no ~/.local/bin on PATH, so `cs` must also resolve as a

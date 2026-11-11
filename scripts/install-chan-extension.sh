@@ -17,6 +17,13 @@ cargo build --locked --release -p mobile-chat-extension
 install -d "$install_root" "$licenses_dir" "$config_dir"
 install -m 0755 target/release/mobile-chat-extension "$binary_path"
 install -m 0644 LICENSE-APACHE "$licenses_dir/LICENSE-APACHE"
+install -d "$install_root/adapters"
+install -m 0644 adapters/*.mjs adapters/package.json adapters/package-lock.json "$install_root/adapters/"
+if command -v npm >/dev/null 2>&1; then
+    npm ci --prefix "$install_root/adapters" --omit=dev --ignore-scripts --no-audit --no-fund
+else
+    printf 'Claude requires Node 22+ and npm ci --prefix %s/adapters --omit=dev --ignore-scripts\n' "$install_root" >&2
+fi
 
 # Chan launches extensions with its own environment; a desktop app started
 # from Finder has no ~/.local/bin on PATH, so `cs` must also resolve as a

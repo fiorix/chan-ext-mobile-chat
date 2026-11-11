@@ -38,6 +38,9 @@ printf '%s\n' \
     '#!/usr/bin/env bash' \
     'printf "%s\n" "C:\\mobile-chat\\mobile-chat-extension.exe"' >"$fake_bin/cygpath"
 chmod 0755 "$fake_bin/uname" "$fake_bin/cygpath"
+# shellcheck disable=SC2016  # The generated npm fixture reads its own arguments.
+printf '#!/usr/bin/env bash\n[[ "$1" == ci && "$2" == --prefix ]] || exit 1\ntouch "$3/npm-tested"\n' >"$fake_bin/npm"
+chmod 0755 "$fake_bin/npm"
 
 run_install() {
     local label=$1
@@ -58,6 +61,8 @@ run_install() {
     cmp "$binary" "$install_root/$executable"
     [[ -x "$install_root/$executable" ]]
     [[ -f "$install_root/licenses/LICENSE-APACHE" ]]
+    [[ -f "$install_root/adapters/bridge.mjs" ]]
+    [[ "$system" == MINGW* || -f "$install_root/adapters/npm-tested" ]]
     grep -Fq 'name = "Mobile Chat"' "$chan_home/extensions/mobile-chat.toml"
     grep -Fq 'capabilities = ["session-context"]' "$chan_home/extensions/mobile-chat.toml"
 }

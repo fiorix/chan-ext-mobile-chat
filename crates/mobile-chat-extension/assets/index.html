@@ -29,6 +29,7 @@
         <details id="actions" hidden>
           <summary aria-label="Conversation actions">&#8943;</summary>
           <div class="menu">
+            <button id="interrupt" type="button" hidden>Interrupt turn</button>
             <button id="stop" type="button" class="danger">Stop agent</button>
           </div>
         </details>
@@ -37,8 +38,20 @@
       <section id="welcome" class="welcome">
         <h2>New conversation</h2>
         <form id="create-form">
-          <label for="agent">Agent</label>
-          <select id="agent" required></select>
+          <div class="agent-model-row">
+            <div>
+              <label for="agent">Agent</label
+              ><select id="agent" required></select>
+            </div>
+            <div id="model-field" hidden>
+              <label for="model">Model</label
+              ><select id="model"></select>
+            </div>
+          </div>
+          <div id="model-status" class="muted" role="status" hidden></div>
+          <button id="retry-models" type="button" hidden>
+            Retry loading models
+          </button>
           <label for="first-message">What would you like to work on?</label>
           <textarea
             id="first-message"
@@ -69,6 +82,10 @@
         <div id="load-errors" class="notice" hidden></div>
       </section>
       <section id="chat" class="chat" hidden>
+        <div id="session-model-field" class="session-model-row" hidden>
+          <label for="session-model">Model for next turn</label>
+          <select id="session-model"></select>
+        </div>
         <p id="detail" class="detail" hidden></p>
         <button id="connect-agent" type="button" class="connect-agent" hidden>
           Connect chat
@@ -89,6 +106,7 @@
         </button>
         <div id="ended" class="ended" hidden>
           <span>Conversation saved.</span
+          ><button id="resume" type="button" hidden>Resume session</button
           ><button id="another" type="button">New conversation</button>
         </div>
         <form id="composer" class="composer">

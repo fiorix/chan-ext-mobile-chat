@@ -199,6 +199,34 @@ summary::-webkit-details-marker {
 #create {
   align-self: flex-end;
 }
+.agent-model-row {
+  display: flex;
+  gap: 12px;
+}
+.agent-model-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.agent-model-row label {
+  display: block;
+  margin-bottom: 8px;
+}
+.agent-model-row select,
+.session-model-row select {
+  width: 100%;
+  min-width: 0;
+}
+.session-model-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.session-model-row label {
+  flex-shrink: 0;
+  font-size: 12px;
+}
 #recent-title {
   margin-bottom: 12px;
 }

@@ -11,9 +11,17 @@ const ui = Object.fromEntries(
     "peek",
     "actions",
     "stop",
+    "interrupt",
+    "resume",
     "notice",
     "welcome",
     "agent",
+    "model",
+    "model-field",
+    "model-status",
+    "retry-models",
+    "session-model",
+    "session-model-field",
     "first-message",
     "create",
     "create-form",
@@ -56,6 +64,7 @@ const state = {
   hasMore: false,
   loading: false,
   busy: new Set(),
+  catalogs: new Map(),
   retryDelay: 500,
   whatsapp: null,
   waChats: null,
@@ -152,7 +161,7 @@ function connect() {
     if (state.socket !== socket) return;
     state.connected = false;
     for (const [key, pending] of state.pending) {
-      if (["hello", "peek", "history"].includes(pending.payload.op)) {
+      if (["hello", "peek", "history", "models"].includes(pending.payload.op)) {
         state.pending.delete(key);
         pending.reject(
           new Error("Connection lost. Please try again after reconnecting."),
@@ -265,10 +274,15 @@ function renderHeader() {
     : showChat
       ? `${conversation.agent} · ${phases[conversation.phase] || conversation.phase}`
       : "Your agents, one conversation at a time";
-  ui.peek.hidden = !showChat || ended(conversation?.phase);
+  ui.peek.hidden =
+    !showChat || ended(conversation?.phase) || conversation?.structured;
   ui.peek.disabled = !state.connected;
   ui.actions.hidden = !showChat || ended(conversation?.phase);
   ui.stop.disabled = !state.connected || state.busy.has("stop");
+  ui.interrupt.hidden = !conversation?.can_interrupt;
+  ui.interrupt.disabled = !state.connected || state.busy.has("interrupt");
+  ui.resume.hidden = !conversation?.can_resume;
+  ui.resume.disabled = !state.connected || state.busy.has("resume");
   ui.create.disabled =
     !state.connected || !state.context || state.busy.has("create");
   if (showChat) {
@@ -288,7 +302,89 @@ function renderHeader() {
         updateQuestion(document.getElementById(`message-${entry.id}`), entry);
     }
   }
+  renderModels();
   renderSaved();
+}
+
+function modelOptions(select, models, selected, defaultLabel) {
+  const options = [{ id: "", label: defaultLabel }, ...models];
+  if (selected && !options.some((option) => option.id === selected))
+    options.push({ id: selected, label: selected });
+  const encoded = JSON.stringify(options);
+  if (select.dataset.options !== encoded) {
+    select.replaceChildren(
+      ...options.map((model) => {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.label;
+        option.title = model.description || "";
+        return option;
+      }),
+    );
+    select.dataset.options = encoded;
+  }
+  select.value = selected || "";
+  // The default is available when creating a conversation. Once overridden,
+  // select an explicit model so future turns and resumed sessions agree.
+  select.options[0].disabled = select === ui["session-model"] && !!selected;
+}
+
+function renderModels() {
+  const agent = ui.agent.value;
+  const info = state.snapshot?.model_agents?.[agent];
+  ui["model-field"].hidden = !info;
+  ui["model-status"].hidden = true;
+  ui["retry-models"].hidden = true;
+  if (info && state.home) {
+    const key = `${state.context?.window_id}:${agent}`;
+    if (state.connected && state.context && !state.catalogs.has(key)) {
+      const catalog = { loading: true, models: [] };
+      state.catalogs.set(key, catalog);
+      request("models", { agent })
+        .then((result) => {
+          catalog.models = result.models;
+        })
+        .catch((error) => {
+          catalog.error = error.message;
+        })
+        .finally(() => {
+          catalog.loading = false;
+          renderModels();
+        });
+    }
+    const catalog = state.catalogs.get(key);
+    const selected = ui.model.dataset.agent === agent ? ui.model.value : "";
+    ui.model.dataset.agent = agent;
+    modelOptions(
+      ui.model,
+      catalog?.models || [],
+      selected,
+      info.default_model ? `Default (${info.default_model})` : "CLI default",
+    );
+    ui.model.disabled = !state.connected || !catalog || catalog.loading;
+    ui["model-status"].textContent = catalog?.loading
+      ? "Loading models..."
+      : catalog?.error
+        ? `Models unavailable: ${catalog.error}`
+        : "";
+    ui["model-status"].hidden = !ui["model-status"].textContent;
+    ui["retry-models"].hidden = !catalog?.error;
+    ui["retry-models"].disabled = !state.connected;
+  }
+  const conversation = state.conversation;
+  ui["session-model-field"].hidden = !conversation?.structured;
+  if (conversation?.structured) {
+    modelOptions(
+      ui["session-model"],
+      conversation.models || [],
+      conversation.model,
+      "CLI default",
+    );
+    ui["session-model"].disabled =
+      !state.connected ||
+      !conversation.can_set_model ||
+      state.busy.has("model");
+  }
 }
 
 function renderSaved() {
@@ -742,12 +838,24 @@ function renderEntries() {
       node.append(header, body, delivery);
       if (entry.question) addQuestion(node, entry);
     }
+    const body = node.querySelector(".message-body");
+    if (node._html !== entry.html) {
+      body.innerHTML = entry.html;
+      node._html = entry.html;
+      for (const link of body.querySelectorAll("a")) {
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+      }
+    }
+    node.dataset.kind = entry.kind;
     const delivery = node.querySelector(".delivery");
     const labels = {
       saved: "Waiting to send",
       sending: "Sending",
       queued: "Queued",
-      read: "Read by agent",
+      read: state.conversation.structured
+        ? "Accepted by session"
+        : "Read by agent",
       uncertain: "Delivery uncertain",
       failed: "Not delivered",
     };
@@ -767,11 +875,37 @@ function renderEntries() {
 function addQuestion(node, entry) {
   const form = document.createElement("form");
   form.className = "question-form";
+  if (entry.question.native?.approval) {
+    for (const [label, allow] of [
+      ["Approve once", true],
+      ["Deny", false],
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", () =>
+        busy(entry.id, () =>
+          request("approve", {
+            conversation_id: state.active,
+            question_id: entry.id,
+            allow,
+          }),
+        ),
+      );
+      form.append(button);
+    }
+    const status = document.createElement("p");
+    status.className = "question-state";
+    node.append(form, status);
+    return;
+  }
   const options = document.createElement("div");
   options.className = "question-options";
   const label = document.createElement("label");
   label.htmlFor = `answer-${entry.id}`;
-  label.textContent = "Your answer";
+  label.textContent = entry.question.native?.multi_select
+    ? "Your answer (choose one or more)"
+    : "Your answer";
   const input = document.createElement("textarea");
   input.id = label.htmlFor;
   input.rows = 2;
@@ -782,7 +916,14 @@ function addQuestion(node, entry) {
     button.type = "button";
     button.textContent = option;
     button.addEventListener("click", () => {
-      input.value = option;
+      if (entry.question.native?.multi_select) {
+        const selected = input.value ? input.value.split(", ") : [];
+        input.value = (
+          selected.includes(option)
+            ? selected.filter((value) => value !== option)
+            : [...selected, option]
+        ).join(", ");
+      } else input.value = option;
       editAnswer(entry.id, input.value);
       updateQuestion(node, state.entries.get(entry.id));
     });
@@ -815,18 +956,24 @@ function updateQuestion(node, entry) {
   const pending = entry.question.status === "pending";
   node.querySelector(".question-form").hidden = !pending;
   node.querySelector(".question-state").textContent = {
-    pending: "Waiting for your answer",
+    pending: entry.question.native?.approval
+      ? "Waiting for your approval"
+      : "Waiting for your answer",
     answered: "Answered",
     cancelled: "Cancelled",
-    inactive: "Agent stopped · question inactive",
+    inactive: "Request no longer active",
   }[entry.question.status];
   const input = node.querySelector("textarea");
-  if (document.activeElement !== input)
+  if (input && document.activeElement !== input)
     input.value = state.view.answers[entry.id] || "";
   for (const button of node.querySelectorAll(".question-options button"))
     button.setAttribute(
       "aria-pressed",
-      String(button.textContent === input.value),
+      String(
+        entry.question.native?.multi_select
+          ? input.value.split(", ").includes(button.textContent)
+          : button.textContent === input.value,
+      ),
     );
   for (const control of node.querySelectorAll("button, textarea"))
     control.disabled = !state.connected || state.busy.has(entry.id);
@@ -982,6 +1129,20 @@ async function flushView() {
     );
 }
 
+ui.agent.addEventListener("change", renderModels);
+ui["retry-models"].addEventListener("click", () => {
+  state.catalogs.delete(`${state.context?.window_id}:${ui.agent.value}`);
+  renderModels();
+});
+ui["session-model"].addEventListener("change", () => {
+  const conversationId = state.active;
+  const model = ui["session-model"].value;
+  if (!model) return;
+  busy("model", () =>
+    request("set_model", { conversation_id: conversationId, model }),
+  );
+});
+
 ui["create-form"].addEventListener("submit", (event) => {
   event.preventDefault();
   const text = ui["first-message"].value;
@@ -992,7 +1153,13 @@ ui["create-form"].addEventListener("submit", (event) => {
   }
   busy("create", async () => {
     await flushView();
-    const result = await request("create", { agent: ui.agent.value, text });
+    const result = await request("create", {
+      agent: ui.agent.value,
+      text,
+      model: state.snapshot?.model_agents?.[ui.agent.value]
+        ? ui.model.value || null
+        : null,
+    });
     state.home = false;
     window.name = `mobile-chat:${result.conversation_id}`;
     if (ui["first-message"].value === text) ui["first-message"].value = "";
@@ -1055,6 +1222,15 @@ ui.stop.addEventListener("click", () =>
     ui.actions.open = false;
     await request("stop", { conversation_id: state.active });
   }),
+);
+ui.interrupt.addEventListener("click", () =>
+  busy("interrupt", () => {
+    ui.actions.open = false;
+    return request("interrupt", { conversation_id: state.active });
+  }),
+);
+ui.resume.addEventListener("click", () =>
+  busy("resume", () => request("resume", { conversation_id: state.active })),
 );
 ui["connect-agent"].addEventListener("click", () =>
   busy("connect-agent", () =>

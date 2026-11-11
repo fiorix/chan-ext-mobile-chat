@@ -2,16 +2,18 @@
 
 A [Chan](https://github.com/fiorix/chan) extension for talking to Claude, Codex, and Kimi from a phone.
 
-Each Mobile Chat tab opens one conversation. Choose an agent and send a first message; its terminal starts directly on side B while you stay in chat. Claude and Codex connect automatically. For Kimi, finish startup through **Peek** if needed, then choose **Connect chat** once its normal input is ready. Replies, progress, and questions appear in the iframe. Questions accept choices or free text and stay pending while you are away.
+Each Mobile Chat tab opens one conversation. New Claude and Codex conversations use structured sessions: replies stream into chat, native questions accept choices or free text, and tool approval requests have **Approve once** and **Deny** buttons. **Interrupt turn** cancels current work while keeping the session available. Kimi and explicitly configured terminal agents use **Peek** and **Connect chat**.
 
-Conversations, composer drafts, partial answers, and reading position are saved on the devserver. Closing a chat tab leaves its agent running. Reopen it from **Saved conversations**, or use **Stop agent** to end that agent and retain its history. **Peek** selects its terminal for native CLI permission or login prompts; Chan's A/B toggle returns to chat.
+Choose **Model** beside **Agent** when starting a conversation. Choices come from the installed provider's catalog; leaving the default selected uses the configured model or CLI default. In a structured conversation, **Model for next turn** saves a new choice without replacing the session. Switching is available only between turns, with no queued messages or pending questions. The choice survives reload and explicit session resume. Catalog visibility does not guarantee quota or account access.
+
+Conversations, composer drafts, partial answers, and reading position are saved on the devserver. Closing a tab or disconnecting the browser leaves its agent running. **Stop agent** ends that conversation's owned process and retains history. Structured sessions offer **Resume session** when the provider session is saved. Resume starts a new process with that model context; it never replays old messages or approvals. Unconfirmed delivery remains visible.
 
 ## Install
 
-Install v0.3.0 from the release assets:
+Install v0.4.0:
 
 ```sh
-curl -fsSL https://github.com/fiorix/chan-ext-mobile-chat/releases/download/v0.3.0/install.sh | MOBILE_CHAT_VERSION=v0.3.0 bash
+curl -fsSL https://github.com/fiorix/chan-ext-mobile-chat/releases/download/v0.4.0/install.sh | MOBILE_CHAT_VERSION=v0.4.0 bash
 ```
 
 Or build and install this checkout:
@@ -22,7 +24,7 @@ Or build and install this checkout:
 
 Both methods install the extension under `~/.local/lib/mobile-chat` and write its declaration at `~/.chan/extensions/mobile-chat.toml`. Override the roots with `MOBILE_CHAT_INSTALL_ROOT` and `CHAN_HOME`. Restart Chan, then open **Mobile Chat** from the command launcher's Apps category. Rebuild and reinstall after changing embedded browser assets.
 
-Use Chan v0.86.0 or newer for `cs terminal new --command` and repeated `--env`. The complete restoration flow also needs the small [companion Chan patch](host/README.md), tested against Chan 0.96.0. It supplies persistent extension-instance and workspace identities, plus exact terminal selection for Peek. Without it, reopen saved conversations manually after restoring a window; history across a Chan restart remains scoped to that older runtime. No host changes are installed by the extension installer.
+Structured sessions require Unix, Node 22 or later, installed/authenticated Claude or Codex CLIs, and a Chan control server that reports its workspace directory through `identify` (tested with Chan 0.127.0). The installer copies the adapters beside the binary and runs `npm ci` for the pinned Claude Agent SDK. Codex needs Node but does not import that SDK. Terminal sessions require Chan v0.86.0 or newer for `cs terminal new --command` and repeated `--env`. Windows currently uses the terminal adapter. The complete restoration flow also needs the small [companion Chan patch](host/README.md), tested against Chan 0.96.0. It supplies persistent extension-instance and workspace identities, plus exact terminal selection for Peek. Without it, reopen saved conversations manually after restoring a window; history across a Chan restart remains scoped to that older runtime. No host changes are installed by the extension installer.
 
 Chan's shortcuts keep working while the extension has focus through Chan's v2 keyboard relay, in Chan v0.100.0 or newer: the extension relays the chords Chan advertises, matched by the symbol the keyboard layout types. With an older Chan the extension still works, but its frame keeps those keystrokes.
 
@@ -48,7 +50,10 @@ command = "/Users/me/.kimi-code/bin/kimi --auto"
 # Commands can include existing arguments, wrappers, and shell syntax.
 [agent.codex]
 command = "codex --profile work"
-submit_chord = "codex"
+transport = "codex"
+
+[agent.claude]
+model = "sonnet"
 
 [health]
 boot_timeout_secs = 45
@@ -56,48 +61,31 @@ poll_interval_secs = 5
 stall_after_secs = 120
 ```
 
-Chan spawns the command through a shell without reading login files. Set an absolute command if only your shell configuration puts an agent on PATH. Custom roster entries must specify a `submit_chord`: `claude`, `codex`, `kimi`, `gemini`, or `opencode`. An explicit command replaces the default command and its permission flags. On Unix, Claude and Codex commands receive the brief as a quoted positional argument after `--`; wrappers must forward arguments. Set `prompt_argument = false` for a wrapper that needs the explicit **Connect chat** path. Kimi and Windows default to that explicit path. Configuration changes take effect when Chan restarts.
+Commands run through a shell without reading login files. Set an absolute command if only your shell configuration puts an agent on PATH. Wrappers must forward protocol arguments. `transport` is `claude`, `codex`, or `terminal`; Unix defaults to structured transport for the names `claude` and `codex`. Custom structured entries need an explicit transport but no submit chord. `model` optionally selects the provider model.
 
-The startup timeout controls terminal discovery and the hint to inspect startup prompts. A long queued message produces a Peek hint after `stall_after_secs`; silence never triggers a restart or proves completion.
+Existing saved conversations retain their terminal transport. New conversations use the current configuration. Remove old permission-bypass flags when moving a custom command to structured sessions; commands that expect a TUI should explicitly set `transport = "terminal"`. Terminal entries require a known `submit_chord` (`claude`, `codex`, `kimi`, `gemini`, or `opencode`) unless their roster name already identifies one. `prompt_argument = false` selects the terminal adapter's explicit **Connect chat** path. Configuration changes take effect when Chan restarts.
+
+`boot_timeout_secs` bounds structured initialization. The poll and stall settings apply to terminal discovery and queued terminal messages. Silence never triggers an automatic restart. For development, `MOBILE_CHAT_ADAPTER` overrides the path to `adapters/bridge.mjs`, and `MOBILE_CHAT_NODE` selects the Node executable.
 
 ## Permissions
 
-Default commands retain the agents' no-prompt modes:
+Structured defaults use Codex's `untrusted` approval policy with `workspace-write` sandboxing, and Claude's `default` permission mode with SDK permission callbacks. Native requests appear as inline cards. Approvals apply once to the displayed request, never to the whole session. Unsupported Codex server requests are refused and reported. Native user questions support free text, choices, and Claude's multiple selections. Cancelling a grouped question cancels the provider request.
 
-| Agent | Command |
-|---|---|
-| claude | `claude --permission-mode bypassPermissions` |
-| codex | `codex --dangerously-bypass-approvals-and-sandbox` |
-| kimi | `kimi --auto` |
-| gemini (optional) | `gemini --yolo` |
-| opencode (optional) | `opencode --auto` |
+The configured CLIs still load their own settings, authentication, hooks, and project instructions. Already allowed operations follow those settings; this extension does not promise an approval for every tool. It does not change durable CLI settings. Structured sessions have no live TUI or Peek tab. Log in to each CLI separately before starting a conversation.
 
-The chat brief tells the agent to ask inline before irreversible or outward-facing actions, including pushing commits, deleting work, installing packages, and changing credentials or durable configuration. Existing explicit authorization applies; reading, builds, tests, and reversible workspace edits can proceed. This relies on the agent following instructions; it is not an enforced sandbox. Custom commands control their own permission flags, and any remaining native prompts are available through Peek.
+Structured agents receive the control socket, window, workspace, and library identity resolved from their serving Chan instance, plus the Chan home and executable search path. `cs` and `chan shell` therefore target the conversation's window. Parent-terminal session IDs, tab/group identity, MCP descriptors, and tunnel credentials are not inherited. These commands still follow the provider's normal tool approval policy.
+
+Terminal defaults retain their existing permission flags (`claude --permission-mode bypassPermissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `kimi --auto`, `gemini --yolo`, and `opencode --auto`). Their helper brief asks for inline consent before irreversible or outward-facing actions, but that relies on agent instructions rather than provider enforcement. Native terminal prompts remain available through Peek.
 
 ## Agent channel
 
-The extension launches each agent through `cs terminal new`, with a unique terminal handle and an extension-owned chat brief. It does not create a team or write project instructions. The spawn environment includes `MOBILE_CHAT_HELPER` (this executable) and `MOBILE_CHAT_SESSION` (a private connection descriptor).
+The Rust service owns one Node adapter process group per structured conversation. Codex speaks app-server JSON-RPC over stdin/stdout; Claude uses the official Agent SDK with streaming input and `canUseTool`. The service discovers the working directory from the Chan control server selected for the current window. Prompts are protocol data, never shell command text. Message and response bodies are limited to 64 KiB of UTF-8.
 
-Claude and Codex receive the brief through their CLI initial-prompt argument, so startup dialogs never receive queued bootstrap keystrokes. Kimi's `--prompt` runs non-interactively; its brief is queued only after the user chooses **Connect chat**. The agent first acknowledges readiness. Only then does the extension deliver saved user messages as short `cs terminal write` references. The helper retrieves the full message, avoiding the terminal queue's 4096-byte limit. Message bodies may contain up to 64 KiB of UTF-8.
+Explicit provider completion releases the next queued message. Browser retries are deduplicated before sending work or answering native requests. A process failure marks unconfirmed delivery uncertain and unsent work failed. Stop and interrupt deactivate pending requests; resume requires an explicit action and a matching workspace. Browser reconnection only subscribes to retained state. The host restoration limitation described above still applies across Chan restarts.
 
-```sh
-"$MOBILE_CHAT_HELPER" agent ready
-"$MOBILE_CHAT_HELPER" agent read MESSAGE_ID
+The terminal adapter uses `cs terminal new`, a unique handle, and `MOBILE_CHAT_HELPER` / `MOBILE_CHAT_SESSION` discovery variables. It sends short message references through `cs terminal write`; the helper retrieves the full text. Agents post through `agent ready`, `agent read MESSAGE_ID`, `agent reply --to MESSAGE_ID`, and `agent ask --to MESSAGE_ID --option Local --option Remote`. Reply and question bodies accept a positional argument, `--file`, or stdin. An agent must yield with `ready` or a final reply to receive the next queued reference.
 
-"$MOBILE_CHAT_HELPER" agent reply --id MESSAGE_ID-progress --to MESSAGE_ID \
-  --progress "Checking the implementation."
-"$MOBILE_CHAT_HELPER" agent reply --id MESSAGE_ID-final --to MESSAGE_ID \
-  --file reply.md
-
-"$MOBILE_CHAT_HELPER" agent ask --id MESSAGE_ID-question --to MESSAGE_ID \
-  --option Local --option Remote "Where should we run this?"
-```
-
-Reply and question bodies accept a positional argument, `--file`, or stdin. Request IDs contain letters, digits, underscores, or hyphens. Retry the same operation with the same ID and content to recover a lost acknowledgment without creating a duplicate.
-
-An `ask` returns immediately. The agent finishes any independent work, calls `agent ready`, and yields; an answer arrives later as another queued message. Delivery is limited to one message per completed turn. A final reply or explicit `ready` allows the next message; progress updates do not. `read` returns its original `question_id`. Questions never time out or imply consent. `cs terminal survey` is not part of this channel.
-
-Markdown replies support code, lists, links, and tables. Raw HTML is escaped, unsafe link schemes are disabled, and remote images are omitted.
+Markdown supports code, lists, links, and tables. Raw HTML is escaped, unsafe link schemes are disabled, and remote images are omitted.
 
 ## WhatsApp bridge
 
@@ -113,6 +101,8 @@ media_max_bytes = 16777216  # a single media file larger than this is not stored
 media = ["image", "video", "audio", "document", "sticker"]
 reply_progress = true     # forward agent progress updates, not just final replies
 ```
+
+Native tool approvals must be answered in Mobile Chat using its approval buttons. WhatsApp can send prompts and ordinary question answers; a text message cannot approve a native tool request. Streamed fragments are withheld until the provider commits their text.
 
 The bridge is a `whatsapp-bridge` library crate linked into the binary behind the default-on `whatsapp` cargo feature; build with `--no-default-features` for a core-only build. A `[whatsapp]` section is unknown to a core-only binary, so keep it out of the config there. Keys here are read once at startup and take effect when Chan restarts; everything a person changes from the phone lives in the bridge's own `settings.json` and reloads live.
 
@@ -166,16 +156,16 @@ A send is saved before acknowledgment. Its delivery state distinguishes waiting,
 
 The composer displays **Saved**, **Saving...**, or an offline warning. Reload restores the last server-saved state; text typed while disconnected exists only in the current iframe until it reconnects. Return inserts a newline; Ctrl/Cmd+Enter sends on desktop.
 
-With the companion host bridge, restarting Chan restores conversations and tab bindings while marking old agent runs stopped. It does not claim to resume the agent's model context. Start a new conversation to launch another agent.
+With the companion host bridge, restarting Chan restores conversations and tab bindings while marking old agent runs stopped. Structured sessions with a retained provider session offer explicit **Resume session**; terminal conversations require a new conversation to launch another agent.
 
 ## Limits
 
-- Native trust and login prompts, and permission prompts enabled by custom commands, require Peek.
-- Startup depends on the agent following the chat brief and calling the helper. If chat remains connecting, Peek shows its terminal.
+- Authenticate the provider CLI before starting a structured session. Terminal agents use Peek for native trust, login, and permission prompts.
+- Terminal startup depends on the agent following the chat brief and calling the helper. If chat remains connecting, Peek shows its terminal.
 - Chan must remain running. Chan does not respawn a crashed extension automatically.
 - `cs` must be on PATH, a sibling of the extension executable, or selected by `MOBILE_CHAT_CS`.
 - Conversation snapshots have a 64 MiB size limit. Storage failures are reported without discarding acknowledged history.
-- Windows compilation and unit checks are covered by release CI; this conversation flow has been exercised locally on macOS.
+- Windows compilation and unit checks are covered by release CI. Structured Claude/Codex and terminal browser flows have been exercised in Linux sdme containers; the terminal flow has also been exercised on macOS.
 
 ## Development
 

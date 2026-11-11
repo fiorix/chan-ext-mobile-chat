@@ -1,6 +1,6 @@
 //! Window-scoped Chan operations through the installed `cs` client.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +43,11 @@ pub struct Cs {
     sockets: Mutex<HashMap<String, PathBuf>>,
 }
 
+pub(crate) struct AgentContext {
+    pub workspace: PathBuf,
+    pub env: BTreeMap<String, String>,
+}
+
 impl Cs {
     /// Locate `cs`: an explicit `$MOBILE_CHAT_CS`, then `$PATH`, then a sibling
     /// of this executable (an install that ships both side by side).
@@ -58,6 +63,52 @@ impl Cs {
 
     pub fn binary(&self) -> &Path {
         &self.binary
+    }
+
+    /// Ask the server selected by the window probe, never the browser, for cwd.
+    #[cfg(unix)]
+    pub(crate) async fn agent_context(&self, window: &str) -> Result<AgentContext> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let socket = self.socket_for(window).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = tokio::net::UnixStream::connect(&socket).await?;
+            stream.write_all(b"{\"type\":\"identify\"}\n").await?;
+            let mut line = String::new();
+            BufReader::new(stream.take(65536)).read_line(&mut line).await?;
+            let reply: serde_json::Value = serde_json::from_str(&line)?;
+            if reply["status"] != "ok" { anyhow::bail!("Chan could not identify the workspace"); }
+            let identity: serde_json::Value = serde_json::from_str(reply["message"].as_str().context("Missing Chan identity")?)?;
+            let root = PathBuf::from(identity["workspace_root"].as_str().context("This Chan server does not identify its workspace directory. Upgrade Chan to use structured sessions.")?);
+            if !root.is_absolute() || !root.is_dir() { anyhow::bail!("Chan returned an unavailable workspace directory"); }
+            let mut env = BTreeMap::from([
+                ("CHAN".into(), "1".into()),
+                ("CHAN_CONTROL_SOCKET".into(), socket.to_str().context("Chan socket path is not UTF-8")?.into()),
+                ("CHAN_WINDOW_ID".into(), window.into()),
+                ("CHAN_WORKSPACE_PATH".into(), root.to_str().context("Workspace path is not UTF-8")?.into()),
+                ("CHAN_WORKSPACE_NAME".into(), root.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                ("CHAN_HOME".into(), crate::config::chan_home().to_string_lossy().into_owned()),
+            ]);
+            if let Some(library) = identity["library_id"].as_str() {
+                env.insert("CHAN_LIBRARY_ID".into(), library.into());
+            }
+            // Desktop launchers may locate cs beside the extension rather than on PATH.
+            let mut paths = vec![self.binary.parent().context("cs directory")?.to_path_buf()];
+            if let Ok(binary) = self.binary.canonicalize() && let Some(parent) = binary.parent() { paths.push(parent.to_path_buf()); }
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+            env.insert("PATH".into(), std::env::join_paths(paths)?.into_string().map_err(|_| anyhow::anyhow!("Agent PATH is not UTF-8"))?);
+            Ok(AgentContext { workspace: root, env })
+        }).await.context("Chan workspace lookup timed out")?
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn agent_context(&self, _window: &str) -> Result<AgentContext> {
+        anyhow::bail!(
+            "Structured sessions currently require Unix; configure transport = 'terminal'."
+        )
+    }
+
+    pub(crate) async fn workspace(&self, window: &str) -> Result<PathBuf> {
+        Ok(self.agent_context(window).await?.workspace)
     }
 
     /// A driver pointed at an arbitrary path, for tests that never run it.
@@ -216,13 +267,16 @@ fn cs_file_name() -> &'static str {
 /// then stable-named devserver sockets, then anything else that looks like a
 /// chan control socket. Dead entries cost only a failed connect.
 fn socket_candidates() -> Vec<PathBuf> {
-    let parent = parent_pid();
+    socket_candidates_in(socket_dirs(), parent_pid())
+}
+
+fn socket_candidates_in(dirs: Vec<PathBuf>, parent: Option<u32>) -> Vec<PathBuf> {
     let mut pid_named = Vec::new();
     let mut stable = Vec::new();
     let mut rest = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
 
-    for dir in socket_dirs() {
+    for dir in dirs {
         if seen.contains(&dir) {
             continue;
         }
@@ -305,9 +359,21 @@ fn socket_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from(runtime));
     }
+    // Chan uses a private per-user fallback when XDG_RUNTIME_DIR is absent
+    // or unsafe. Keep the flat locations for older Chan installations.
+    #[cfg(unix)]
+    dirs.push(private_socket_dir(Path::new("/tmp")));
     dirs.push(std::env::temp_dir());
     dirs.push(PathBuf::from("/tmp"));
     dirs
+}
+
+#[cfg(unix)]
+fn private_socket_dir(root: &Path) -> PathBuf {
+    root.join(format!(
+        "chan-control-{}",
+        rustix::process::geteuid().as_raw()
+    ))
 }
 
 /// Our parent is the serving `chan-server`, so its pid narrows the candidate
@@ -326,6 +392,47 @@ fn parent_pid() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_context_uses_the_selected_servers_identity() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let directory = tempfile::tempdir().unwrap();
+        let cs = Cs::for_test(std::env::current_exe().unwrap());
+        for window in ["window-a", "window-b"] {
+            let root = directory.path().join(window);
+            std::fs::create_dir(&root).unwrap();
+            let socket = directory.path().join(format!("{window}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            cs.set_test_socket(window, socket.clone()).await;
+            let identity = serde_json::json!({"workspace_root":root, "library_id":window});
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                    "identify"
+                );
+                let response = serde_json::json!({"status":"ok", "message":identity.to_string()});
+                stream
+                    .get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let context = cs.agent_context(window).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(context.workspace, root);
+            assert_eq!(context.env["CHAN_CONTROL_SOCKET"], socket.to_str().unwrap());
+            assert_eq!(context.env["CHAN_WINDOW_ID"], window);
+            assert_eq!(context.env["CHAN_LIBRARY_ID"], window);
+            assert_eq!(context.env["CHAN_WORKSPACE_PATH"], root.to_str().unwrap());
+            assert!(!context.env.contains_key("CHAN_SESSION_ID"));
+            assert!(!context.env.contains_key("CHAN_TUNNEL_TOKEN"));
+        }
+    }
 
     #[test]
     fn stderr_wins_over_stdout_when_reporting_a_failure() {
@@ -397,6 +504,26 @@ mod tests {
                 "chan's Windows control sockets are named pipes"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_sockets_in_chans_private_fallback_directory() {
+        use std::os::unix::{fs::MetadataExt, net::UnixListener};
+
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let private = root.path().join(format!("chan-control-{uid}"));
+        std::fs::create_dir(&private).unwrap();
+        let socket = private.join("chan-control-s0123456789abcdef.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
+        assert!(socket_candidates_in(vec![root.path().to_path_buf()], None).is_empty());
+        assert_eq!(
+            socket_candidates_in(vec![private_socket_dir(root.path())], None),
+            vec![socket]
+        );
+        assert!(socket_dirs().contains(&PathBuf::from(format!("/tmp/chan-control-{uid}"))));
     }
 
     #[test]

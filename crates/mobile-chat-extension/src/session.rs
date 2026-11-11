@@ -53,12 +53,21 @@ pub(crate) struct Chat {
     updates: broadcast::Sender<()>,
     watcher: Mutex<Option<JoinHandle<()>>>,
     // Serialize terminal writes and stop; this gate carries no conversation data.
-    commands: tokio::sync::Mutex<()>,
+    pub(crate) commands: tokio::sync::Mutex<()>,
+    structured: Mutex<Option<tokio::sync::mpsc::Sender<crate::structured::Command>>>,
 }
 
 impl Drop for Chat {
     fn drop(&mut self) {
-        if let Some(task) = self.watcher.get_mut().expect("watcher lock").take() {
+        // Dropping a structured sender lets its detached owner perform
+        // provider cancellation before reaping the process group.
+        if let Some(task) = self.watcher.get_mut().expect("watcher lock").take()
+            && self
+                .structured
+                .get_mut()
+                .expect("structured lock")
+                .is_none()
+        {
             task.abort();
         }
     }
@@ -71,7 +80,9 @@ impl Chat {
         updates: broadcast::Sender<()>,
     ) -> Result<Arc<Self>> {
         if !data.run.phase.ended() {
-            if data.run.scope != runtime.scope {
+            if data.agent.transport.structured() && data.run.launch != Delivery::Saved {
+                data.stop(Phase::Stopped, "The session disconnected. Resume explicitly to continue; unconfirmed messages will not be replayed.");
+            } else if data.run.scope != runtime.scope {
                 data.stop(
                     Phase::Stopped,
                     "Chan restarted. The conversation is saved; the agent has stopped.",
@@ -100,6 +111,7 @@ impl Chat {
             updates,
             watcher: Mutex::new(None),
             commands: tokio::sync::Mutex::new(()),
+            structured: Mutex::new(None),
         });
         chat.write_descriptor()?;
         Ok(chat)
@@ -136,6 +148,7 @@ impl Chat {
                 .collect(),
             agent,
             created_at: now(),
+            models: Vec::new(),
             updated_at: now(),
             revision: 1,
             view_revision: 0,
@@ -158,6 +171,7 @@ impl Chat {
                 queue_depth: 0,
                 session_id: None,
                 accepts_input: false,
+                workspace: None,
             },
             entries: vec![Entry::user(new_id(), body, None)],
             receipts: BTreeMap::new(),
@@ -171,16 +185,41 @@ impl Chat {
         self.data.lock().expect("conversation lock").clone()
     }
 
+    pub(crate) fn next_structured_message(&self) -> Option<Entry> {
+        let data = self.data.lock().expect("conversation lock");
+        if data.run.phase != Phase::Ready || !data.run.accepts_input {
+            return None;
+        }
+        data.entries
+            .iter()
+            .find(|entry| entry.delivery == Some(Delivery::Saved) && entry.reply_to.is_none())
+            .cloned()
+    }
+
     pub(crate) fn retire(&self) {
-        if let Some(task) = self.watcher.lock().expect("watcher lock").take() {
-            task.abort();
+        if let Some(mut task) = self.watcher.lock().expect("watcher lock").take() {
+            if self.structured_sender().is_none() {
+                task.abort();
+            } else {
+                // The tenant calls this on a blocking worker after revoking
+                // runtime.active. Reap before a new scope resumes the same session.
+                tokio::runtime::Handle::current().block_on(async {
+                    if tokio::time::timeout(Duration::from_secs(10), &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                });
+            }
         }
         // Drain any committed write before a new scope opens the same files.
         drop(self.data.lock().expect("conversation lock"));
     }
 
     /// Serialize durable changes on a blocking worker, publishing only committed data.
-    async fn change<T, F>(self: &Arc<Self>, change: F) -> Result<T>
+    pub(crate) async fn change<T, F>(self: &Arc<Self>, change: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Conversation) -> Result<T> + Send + 'static,
@@ -226,6 +265,13 @@ impl Chat {
             return;
         }
         let weak = Arc::downgrade(self);
+        if self.data().agent.transport.structured() {
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
+            *self.structured.lock().expect("structured lock") = Some(tx);
+            let runtime = Arc::clone(&self.runtime);
+            *watcher = Some(tokio::spawn(crate::structured::run(weak, runtime, rx)));
+            return;
+        }
         let interval = self.runtime.config.health.poll_interval_secs.clamp(1, 30);
         *watcher = Some(tokio::spawn(async move {
             let mut missing = 0;
@@ -259,6 +305,13 @@ impl Chat {
         question: Option<String>,
         cancel: bool,
     ) -> Result<Value> {
+        if self.data().agent.transport.structured()
+            && let Some(question) = &question
+        {
+            return self
+                .native_answer(id, fingerprint, body, question.clone(), cancel, false)
+                .await;
+        }
         check_body(&body)?;
         self.change(move |data| {
             if let Some(result) = data.receipt(&id, &fingerprint)? {
@@ -295,6 +348,163 @@ impl Chat {
         .await
     }
 
+    pub(crate) async fn set_model(
+        self: &Arc<Self>,
+        id: String,
+        fingerprint: String,
+        model: String,
+    ) -> Result<Value> {
+        check_model(&model)?;
+        let _command = self.commands.lock().await;
+        self.change(move |data| {
+            if let Some(result) = data.receipt(&id, &fingerprint)? { return Ok(result); }
+            if !data.can_set_model() { bail!("Models can only be changed between turns, with no queued messages or pending questions."); }
+            if !data.models.iter().any(|choice| choice.id == model) { bail!("Model is not in this agent's catalog."); }
+            data.agent.model = Some(model.clone());
+            let result = json!({"model":model});
+            data.record(id, fingerprint, result.clone());
+            Ok(result)
+        }).await
+    }
+
+    fn structured_sender(&self) -> Option<tokio::sync::mpsc::Sender<crate::structured::Command>> {
+        self.structured.lock().expect("structured lock").clone()
+    }
+
+    pub(crate) async fn native_answer(
+        self: &Arc<Self>,
+        id: String,
+        fingerprint: String,
+        body: String,
+        question_id: String,
+        cancel: bool,
+        approval: bool,
+    ) -> Result<Value> {
+        let _command = self.commands.lock().await;
+        check_body(&body)?;
+        if let Some(result) = self.data().receipt(&id, &fingerprint)? {
+            return Ok(result);
+        }
+        let sender = self
+            .structured_sender()
+            .context("This session is disconnected.")?;
+        let (result, command) = self.change(move |data| {
+            if data.run.phase.ended() || data.run.phase == Phase::Stopping { bail!("This session is no longer active."); }
+            let question = data.entries.iter_mut().find(|entry| entry.id == question_id)
+                .and_then(|entry| entry.question.as_mut()).context("Question does not exist.")?;
+            if question.status != QuestionStatus::Pending { bail!("This question is no longer pending."); }
+            let native = question.native.as_ref().context("This is not a native question.")?;
+            if native.approval != approval { bail!("Use the explicit approval controls for a tool request."); }
+            if approval && !matches!(body.as_str(), "Approve once" | "Deny") { bail!("Invalid approval decision."); }
+            let message_id = new_id();
+            let command = json!({"type":"answer", "request_id":native.request_id, "question_id":native.question_id,
+                "text":body, "cancel":cancel, "message_id":message_id});
+            question.status = if cancel { QuestionStatus::Cancelled } else { QuestionStatus::Answered };
+            question.answer_id = Some(message_id.clone());
+            data.view.answers.remove(&question_id);
+            let mut entry = Entry::user(message_id.clone(), body, Some(question_id));
+            entry.delivery = Some(Delivery::Sending);
+            data.entries.push(entry);
+            let result = json!({"message_id":message_id});
+            data.record(id, fingerprint, result.clone());
+            Ok((result, command))
+        }).await?;
+        // Commit before answering. A crash here leaves an uncertain answer;
+        // reconnect never automatically reissues authorization to a provider.
+        sender
+            .send(crate::structured::Command::Input(command))
+            .await
+            .context("Agent disconnected before the answer was delivered")?;
+        Ok(result)
+    }
+
+    pub(crate) async fn interrupt(
+        self: &Arc<Self>,
+        id: String,
+        fingerprint: String,
+    ) -> Result<Value> {
+        let _command = self.commands.lock().await;
+        if let Some(result) = self.data().receipt(&id, &fingerprint)? {
+            return Ok(result);
+        }
+        if !self.data().agent.transport.structured() {
+            bail!("Interrupt requires a structured session.");
+        }
+        let sender = self
+            .structured_sender()
+            .context("This session is disconnected.")?;
+        let result = self
+            .change(move |data| {
+                if !matches!(data.run.phase, Phase::Working | Phase::Waiting) {
+                    bail!("There is no active turn to interrupt.");
+                }
+                data.run.detail =
+                    "Interrupt requested. Waiting for the agent to finish the turn.".into();
+                for entry in &mut data.entries {
+                    if entry.delivery == Some(Delivery::Saved) {
+                        entry.delivery = Some(Delivery::Failed);
+                        entry.detail = "Not sent: the turn was interrupted.".into();
+                    }
+                }
+                let result = json!({"interrupted":true});
+                data.record(id, fingerprint, result.clone());
+                Ok(result)
+            })
+            .await?;
+        sender
+            .send(crate::structured::Command::Input(
+                json!({"type":"interrupt"}),
+            ))
+            .await
+            .context("Agent disconnected")?;
+        Ok(result)
+    }
+
+    pub(crate) async fn resume(
+        self: &Arc<Self>,
+        id: String,
+        fingerprint: String,
+        window_id: String,
+    ) -> Result<Value> {
+        let _command = self.commands.lock().await;
+        if let Some(result) = self.data().receipt(&id, &fingerprint)? {
+            return Ok(result);
+        }
+        let workspace = self.runtime.cs.workspace(&window_id).await?;
+        let scope = self.runtime.scope.clone();
+        let result = self
+            .change(move |data| {
+                if !data.agent.transport.structured()
+                    || !data.run.phase.ended()
+                    || data.run.session_id.is_none()
+                {
+                    bail!("This session cannot be resumed.");
+                }
+                if data.run.workspace.as_deref() != workspace.to_str() {
+                    bail!("This session belongs to a different workspace.");
+                }
+                crate::structured::end(data, Phase::Stopped, "");
+                data.run.id = new_id();
+                data.run.scope = scope;
+                data.run.started_at = now();
+                data.run.window_id = window_id;
+                data.run.phase = Phase::Starting;
+                data.run.launch = Delivery::Saved;
+                data.run.bootstrap = Delivery::Saved;
+                data.run.accepts_input = false;
+                let result = json!({"resumed":true});
+                data.record(id, fingerprint, result.clone());
+                Ok(result)
+            })
+            .await?;
+        // Stop/failure have already reaped the old child before allowing resume.
+        if let Some(task) = self.watcher.lock().expect("watcher lock").take() {
+            task.abort();
+        }
+        self.activate();
+        Ok(result)
+    }
+
     pub(crate) async fn save_view(
         self: &Arc<Self>,
         revision: u64,
@@ -313,6 +523,9 @@ impl Chat {
     }
 
     pub(crate) async fn agent(self: &Arc<Self>, token: String, request: Request) -> Result<Value> {
+        if self.data().agent.transport.structured() {
+            bail!("This conversation uses the structured provider protocol.");
+        }
         let fingerprint = digest(&serde_json::to_vec(&request.action)?);
         self.change(move |data| {
             if data.run.token != token || token.is_empty() || data.run.phase.ended()
@@ -367,7 +580,7 @@ impl Chat {
                         id: entry_id.clone(), role: "assistant".into(), kind: "question".into(),
                         body, created_at: now(), reply_to: Some(to), delivery: None,
                         detail: String::new(),
-                        question: Some(Question { options, status: QuestionStatus::Pending, answer_id: None }),
+                        question: Some(Question { options, status: QuestionStatus::Pending, answer_id: None, native: None }),
                     });
                     data.run.phase = Phase::Waiting;
                     data.run.detail.clear();
@@ -397,6 +610,32 @@ impl Chat {
             Ok(())
         })
         .await?;
+        if data.agent.transport.structured() {
+            if let Some(sender) = self.structured_sender() {
+                let (ack, wait) = tokio::sync::oneshot::channel();
+                if sender
+                    .send(crate::structured::Command::Stop(ack))
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::timeout(Duration::from_secs(10), wait)
+                        .await
+                        .context("Agent stop timed out")??;
+                }
+            }
+            return self
+                .change(move |data| {
+                    crate::structured::end(
+                        data,
+                        Phase::Stopped,
+                        "Agent stopped. Resume to continue this session.",
+                    );
+                    let result = json!({"stopped": true});
+                    data.record(id, fingerprint, result.clone());
+                    Ok(result)
+                })
+                .await;
+        }
         let out = self
             .runtime
             .cs
@@ -435,6 +674,9 @@ impl Chat {
 
     pub(crate) async fn peek(&self) -> Result<Value> {
         let data = self.data();
+        if data.agent.transport.structured() {
+            bail!("Structured sessions have no terminal. Questions and approvals appear in chat.");
+        }
         let listed = self
             .runtime
             .cs

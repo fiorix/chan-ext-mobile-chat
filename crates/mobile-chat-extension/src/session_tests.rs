@@ -1,5 +1,318 @@
 use super::*;
 
+#[tokio::test]
+async fn model_selection_is_durable_idempotent_and_only_allowed_between_turns() {
+    let fixture = Fixture::new();
+    fixture.chat.change(|data| {
+        data.agent.transport = crate::config::Transport::Codex;
+        for entry in &mut data.entries { entry.delivery = Some(Delivery::Read); }
+        crate::structured::apply_event(data, json!({"type":"ready", "session_id":"retained",
+            "models":[{"id":"model-a","label":"A","description":""},{"id":"model-b","label":"B","description":""}]}))
+    }).await.unwrap();
+    let first = fixture
+        .chat
+        .set_model("select-a".into(), "a".into(), "model-a".into())
+        .await
+        .unwrap();
+    let saved = fixture
+        .chat
+        .runtime
+        .store
+        .load_all()
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    assert_eq!(saved.agent.model.as_deref(), Some("model-a"));
+    assert_eq!(saved.run.session_id.as_deref(), Some("retained"));
+    assert_eq!(saved.models.len(), 2);
+    assert!(
+        fixture
+            .chat
+            .set_model("unknown".into(), "unknown".into(), "unknown".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .chat
+            .set_model("bad".into(), "bad".into(), "bad\nmodel".into())
+            .await
+            .is_err()
+    );
+    fixture
+        .chat
+        .send(
+            "send-next".into(),
+            "next".into(),
+            "Continue".into(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !fixture.chat.data().snapshot()["can_set_model"]
+            .as_bool()
+            .unwrap()
+    );
+    assert!(
+        fixture
+            .chat
+            .set_model("queued".into(), "queued".into(), "model-b".into())
+            .await
+            .is_err()
+    );
+    for phase in [
+        Phase::Working,
+        Phase::Waiting,
+        Phase::Stopping,
+        Phase::Stopped,
+    ] {
+        fixture
+            .chat
+            .change(move |data| {
+                for entry in &mut data.entries {
+                    entry.delivery = Some(Delivery::Read);
+                }
+                data.run.phase = phase;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .chat
+                .set_model("busy".into(), "busy".into(), "model-b".into())
+                .await
+                .is_err()
+        );
+    }
+    // A retry after a subsequent turn or model change still returns its original receipt.
+    assert_eq!(
+        fixture
+            .chat
+            .set_model("select-a".into(), "a".into(), "model-a".into())
+            .await
+            .unwrap(),
+        first
+    );
+    fixture
+        .chat
+        .change(|data| {
+            data.run.phase = Phase::Ready;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fixture
+        .chat
+        .set_model("select-b".into(), "b".into(), "model-b".into())
+        .await
+        .unwrap();
+    fixture
+        .chat
+        .set_model("select-a".into(), "a".into(), "model-a".into())
+        .await
+        .unwrap();
+    assert_eq!(fixture.chat.data().agent.model.as_deref(), Some("model-b"));
+    fixture
+        .chat
+        .change(|data| {
+            data.agent.transport = crate::config::Transport::Terminal;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .chat
+            .set_model("terminal".into(), "terminal".into(), "model-a".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn native_approvals_require_the_approval_action_and_deduplicate_retries() {
+    let fixture = Fixture::new();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    *fixture.chat.structured.lock().unwrap() = Some(sender);
+    fixture.chat.change(|data| {
+        data.agent.transport = crate::config::Transport::Codex;
+        data.run.phase = Phase::Working;
+        crate::structured::apply_event(data, json!({"type":"question", "request_id":"native-request", "questions":[{"id":"decision", "title":"Run a command?", "options":["Approve once","Deny"], "approval":true}]}))
+    }).await.unwrap();
+    let question = fixture.chat.data().entries.last().unwrap().id.clone();
+    assert!(
+        fixture
+            .chat
+            .send(
+                "ordinary-answer".into(),
+                "fp".into(),
+                "Approve once".into(),
+                Some(question.clone()),
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.chat.data().pending_questions(), 1);
+    let first = fixture
+        .chat
+        .native_answer(
+            "approve".into(),
+            "fp".into(),
+            "Deny".into(),
+            question.clone(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let repeated = fixture
+        .chat
+        .native_answer(
+            "approve".into(),
+            "fp".into(),
+            "Deny".into(),
+            question.clone(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, repeated);
+    let crate::structured::Command::Input(command) = receiver.try_recv().unwrap() else {
+        panic!("expected input")
+    };
+    assert_eq!(command["request_id"], "native-request");
+    assert_eq!(command["text"], "Deny");
+    assert!(
+        receiver.try_recv().is_err(),
+        "retry must not replay an approval"
+    );
+    assert!(
+        fixture
+            .chat
+            .native_answer(
+                "other".into(),
+                "fp".into(),
+                "Approve once".into(),
+                question,
+                false,
+                true
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn streamed_text_keeps_one_entry_and_completion_is_explicit() {
+    let fixture = Fixture::new();
+    let mut data = fixture.chat.data();
+    data.agent.transport = crate::config::Transport::Codex;
+    data.run.phase = Phase::Working;
+    let user = data.entries[0].id.clone();
+    for text in ["part", "partial response", "final response"] {
+        crate::structured::apply_event(&mut data, json!({"type":"text","id":"provider-item","message_id":user,"text":text,"kind":"stream"})).unwrap();
+    }
+    assert_eq!(data.entries.len(), 2);
+    assert_eq!(data.entries[1].body, "final response");
+    assert_eq!(
+        data.run.phase,
+        Phase::Working,
+        "text does not imply completion"
+    );
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"completed","status":"interrupted"}),
+    )
+    .unwrap();
+    assert_eq!(data.run.phase, Phase::Ready);
+    assert!(data.run.accepts_input);
+    assert_eq!(data.entries[1].kind, "progress");
+}
+
+#[test]
+fn disconnect_preserves_session_identity_but_never_requeues_uncertain_work() {
+    let fixture = Fixture::new();
+    let mut data = fixture.chat.data();
+    data.agent.transport = crate::config::Transport::Codex;
+    data.run.session_id = Some("provider-session".into());
+    data.run.workspace = Some("/workspace".into());
+    data.entries[0].delivery = Some(Delivery::Sending);
+    data.entries
+        .push(Entry::user("queued".into(), "unsent".into(), None));
+    crate::structured::end(&mut data, Phase::Failed, "lost pipe");
+    assert_eq!(data.entries[0].delivery, Some(Delivery::Uncertain));
+    assert_eq!(data.entries[1].delivery, Some(Delivery::Failed));
+    assert_eq!(data.snapshot()["can_resume"], true);
+    crate::structured::apply_event(&mut data, json!({"type":"ready", "session_id":"stale"}))
+        .unwrap();
+    assert_eq!(data.run.phase, Phase::Failed);
+    assert_eq!(data.run.session_id.as_deref(), Some("provider-session"));
+}
+
+#[test]
+fn cancellation_retires_every_question_in_a_native_request() {
+    let fixture = Fixture::new();
+    let mut data = fixture.chat.data();
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"question","request_id":"request", "questions":[
+            {"id":"a", "title":"First", "options":[]}, {"id":"b", "title":"Second", "options":[]}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(data.pending_questions(), 2);
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"question_closed", "request_id":"request"}),
+    )
+    .unwrap();
+    assert_eq!(data.pending_questions(), 0);
+    assert_eq!(data.run.phase, Phase::Working);
+    crate::structured::apply_event(&mut data, json!({"type":"completed", "status":"completed"}))
+        .unwrap();
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"question_closed", "request_id":"request"}),
+    )
+    .unwrap();
+    assert_eq!(
+        data.run.phase,
+        Phase::Ready,
+        "late cancellation must not revive a completed turn"
+    );
+}
+
+#[test]
+fn asynchronous_provider_questions_survive_turn_completion() {
+    let fixture = Fixture::new();
+    let mut data = fixture.chat.data();
+    crate::structured::apply_event(&mut data, json!({"type":"question", "request_id":"async", "questions":[{"id":"0", "title":"Where?", "options":["Local"]}]})).unwrap();
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"completed", "status":"completed", "keep_questions":true}),
+    )
+    .unwrap();
+    assert_eq!(data.pending_questions(), 1);
+    assert_eq!(data.run.phase, Phase::Waiting);
+    assert!(
+        !data.run.accepts_input,
+        "queued prompts must not bypass a pending answer"
+    );
+    crate::structured::apply_event(
+        &mut data,
+        json!({"type":"completed", "status":"interrupted"}),
+    )
+    .unwrap();
+    assert_eq!(data.pending_questions(), 0);
+    assert_eq!(data.run.phase, Phase::Ready);
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     chat: Arc<Chat>,
@@ -24,6 +337,8 @@ impl Fixture {
                 id: "conversation-a".into(),
                 fingerprint: "create-fingerprint".into(),
                 agent: Agent {
+                    transport: crate::config::Transport::Terminal,
+                    model: None,
                     name: "claude".into(),
                     command: "wrapper --profile 'mobile chat'".into(),
                     submit_chord: "claude".into(),
@@ -520,6 +835,12 @@ async fn manual_bootstrap_requires_connect_and_is_never_replayed() {
     let mut missing = 0;
     fixture.chat.tick(&mut missing).await.unwrap();
     fixture.chat.tick(&mut missing).await.unwrap();
+    assert_ne!(
+        fixture.chat.data().run.phase,
+        Phase::Failed,
+        "{}",
+        fixture.chat.data().run.detail
+    );
     assert_eq!(fixture.chat.data().run.bootstrap, Delivery::Saved);
     assert!(!fixture.calls().iter().any(|arg| arg == "write"));
     fixture.chat.connect_agent().await.unwrap();

@@ -7,6 +7,7 @@ mod markdown;
 mod model;
 mod session;
 mod store;
+mod structured;
 #[cfg(feature = "whatsapp")]
 mod whatsapp;
 
@@ -188,6 +189,7 @@ impl Tenant {
         fingerprint: String,
         agent: String,
         text: String,
+        model: Option<String>,
         context: BrowserContext,
     ) -> Result<Arc<Chat>> {
         let tenant = Arc::clone(self);
@@ -200,13 +202,20 @@ impl Tenant {
                     .context("Conversation ID is already in use.")?;
                 return Ok(Arc::clone(chat));
             }
-            let agent = tenant
+            let mut agent = tenant
                 .runtime
                 .config
                 .roster()
                 .into_iter()
                 .find(|a| a.name == agent)
                 .context("Agent is not in the configured roster.")?;
+            if let Some(model) = model {
+                model::check_model(&model)?;
+                if !agent.transport.structured() {
+                    bail!("Model selection requires a structured agent.");
+                }
+                agent.model = Some(model);
+            }
             let chat = Chat::create(
                 NewConversation {
                     id: id.clone(),
@@ -255,6 +264,8 @@ impl Tenant {
             .sort_by_key(|summary| std::cmp::Reverse(summary["updated_at"].as_u64().unwrap_or(0)));
         json!({
             "type": "snapshot", "agents": self.runtime.config.roster().iter().map(|a| &a.name).collect::<Vec<_>>(),
+            "model_agents": self.runtime.config.roster().iter().filter(|a| a.transport.structured())
+                .map(|a| (a.name.clone(), json!({"default_model":a.model}))).collect::<std::collections::BTreeMap<_, _>>(),
             "conversations": summaries, "errors": self.errors,
             "conversation": active.and_then(|id| chats.get(id)).map(|chat| chat.data().snapshot()),
             "persistent_host": persistent,
@@ -426,6 +437,14 @@ enum ClientAction {
     Create {
         agent: String,
         text: String,
+        model: Option<String>,
+    },
+    Models {
+        agent: String,
+    },
+    SetModel {
+        conversation_id: String,
+        model: String,
     },
     Attach {
         conversation_id: String,
@@ -455,6 +474,17 @@ enum ClientAction {
     },
     Stop {
         conversation_id: String,
+    },
+    Interrupt {
+        conversation_id: String,
+    },
+    Resume {
+        conversation_id: String,
+    },
+    Approve {
+        conversation_id: String,
+        question_id: String,
+        allow: bool,
     },
     ConnectAgent {
         conversation_id: String,
@@ -523,9 +553,33 @@ async fn handle_client(
             };
             Ok(json!({"conversation_id": active}))
         }
-        ClientAction::Create { agent, text } => {
+        ClientAction::Models { agent } => {
+            let agent = tenant
+                .runtime
+                .config
+                .roster()
+                .into_iter()
+                .find(|a| a.name == agent)
+                .context("Agent is not in the configured roster.")?;
+            let window = context
+                .window_id
+                .as_deref()
+                .context("Chan has not sent this window's context yet.")?;
+            let models = structured::models(&tenant.runtime, &agent, window).await?;
+            Ok(json!({"models":models}))
+        }
+        ClientAction::SetModel {
+            conversation_id,
+            model,
+        } => {
+            tenant
+                .get(&conversation_id)?
+                .set_model(request.id, fingerprint, model)
+                .await
+        }
+        ClientAction::Create { agent, text, model } => {
             let chat = tenant
-                .create(request.id, fingerprint, agent, text, context.clone())
+                .create(request.id, fingerprint, agent, text, model, context.clone())
                 .await?;
             let id = chat.data().id;
             tenant.bind(context.tab_id.clone(), id.clone()).await?;
@@ -576,6 +630,42 @@ async fn handle_client(
             before,
         } => tenant.get(&conversation_id)?.data().page(Some(&before)),
         ClientAction::Peek { conversation_id } => tenant.get(&conversation_id)?.peek().await,
+        ClientAction::Interrupt { conversation_id } => {
+            tenant
+                .get(&conversation_id)?
+                .interrupt(request.id, fingerprint)
+                .await
+        }
+        ClientAction::Resume { conversation_id } => {
+            tenant
+                .get(&conversation_id)?
+                .resume(
+                    request.id,
+                    fingerprint,
+                    context
+                        .window_id
+                        .clone()
+                        .context("Chan has not identified this window")?,
+                )
+                .await
+        }
+        ClientAction::Approve {
+            conversation_id,
+            question_id,
+            allow,
+        } => {
+            tenant
+                .get(&conversation_id)?
+                .native_answer(
+                    request.id,
+                    fingerprint,
+                    if allow { "Approve once" } else { "Deny" }.into(),
+                    question_id,
+                    false,
+                    true,
+                )
+                .await
+        }
         ClientAction::Stop { conversation_id } => {
             tenant
                 .get(&conversation_id)?
@@ -772,7 +862,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(AppState {
             token: "browser-token".into(),
-            config: Config::default(),
+            config: toml::from_str(
+                "[agent.claude]\ntransport = 'terminal'\n[agent.codex]\ntransport = 'terminal'\n",
+            )
+            .unwrap(),
             cs: Arc::new(Cs::for_test(PathBuf::from("/unused/cs"))),
             store: Store::new(dir.path().to_path_buf()).unwrap(),
             address,
@@ -793,6 +886,7 @@ mod tests {
                 "create".into(),
                 "codex".into(),
                 "Hello".into(),
+                None,
                 BrowserContext {
                     window_id: Some("window-a".into()),
                     tab_id: Some("instance".into()),
@@ -832,6 +926,7 @@ mod tests {
                 "create-other".into(),
                 "claude".into(),
                 "Another".into(),
+                None,
                 BrowserContext {
                     window_id: Some("window-a".into()),
                     ..BrowserContext::default()
@@ -881,6 +976,7 @@ mod tests {
                     "stale".into(),
                     "codex".into(),
                     "Stale".into(),
+                    None,
                     BrowserContext::default()
                 )
                 .await
