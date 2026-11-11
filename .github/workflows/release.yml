@@ -77,8 +77,22 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes musl-tools
+          case "$(dpkg --print-architecture)" in
+            amd64) mobile_chat_apt_mirror=https://archive.ubuntu.com/ubuntu ;;
+            arm64) mobile_chat_apt_mirror=https://ports.ubuntu.com/ubuntu-ports ;;
+            *) printf 'unsupported Ubuntu architecture\n' >&2; exit 1 ;;
+          esac
+          # Avoid the runner's Azure mirror list and legacy HTTP sources.
+          mobile_chat_apt_source="$RUNNER_TEMP/mobile-chat-ubuntu.list"
+          printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\n' \
+            "$mobile_chat_apt_mirror" >"$mobile_chat_apt_source"
+          mobile_chat_apt_options=(
+            -o "Dir::Etc::sourcelist=$mobile_chat_apt_source"
+            -o 'Dir::Etc::sourceparts=-'
+            -o 'Acquire::Retries=2'
+          )
+          sudo apt-get "${mobile_chat_apt_options[@]}" update
+          sudo apt-get "${mobile_chat_apt_options[@]}" install --yes musl-tools
       - name: Install the Rust target
         shell: bash
         run: rustup target add "${{ matrix.rust_target }}"
