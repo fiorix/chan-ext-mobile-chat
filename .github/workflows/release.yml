@@ -82,6 +82,28 @@ jobs:
             arm64) mobile_chat_apt_mirror=https://ports.ubuntu.com/ubuntu-ports ;;
             *) printf 'unsupported Ubuntu architecture\n' >&2; exit 1 ;;
           esac
+          # Some hosted runners cannot resolve Ubuntu through their DNS server.
+          sudo python3 - "$mobile_chat_apt_mirror" <<'PY'
+          import ipaddress
+          import json
+          import socket
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          host = urllib.parse.urlsplit(sys.argv[1]).hostname
+          try:
+              socket.getaddrinfo(host, 443, family=socket.AF_INET)
+          except socket.gaierror:
+              with urllib.request.urlopen(f"https://dns.google/resolve?name={host}&type=A", timeout=15) as response:
+                  result = json.load(response)
+              addresses = [str(ipaddress.IPv4Address(answer["data"])) for answer in result.get("Answer", []) if answer["type"] == 1]
+              if result.get("Status") != 0 or not addresses:
+                  raise RuntimeError(f"Could not resolve Ubuntu archive host {host}")
+              with open("/etc/hosts", "a") as hosts:
+                  hosts.writelines(f"\n{address} {host}\n" for address in addresses)
+              print(f"Resolved {host} through DNS-over-HTTPS")
+          PY
           # Avoid the runner's Azure mirror list and legacy HTTP sources.
           mobile_chat_apt_source="$RUNNER_TEMP/mobile-chat-ubuntu.list"
           printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s noble main universe\n' \
