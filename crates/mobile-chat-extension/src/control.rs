@@ -511,7 +511,8 @@ mod tests {
     fn discovers_sockets_in_chans_private_fallback_directory() {
         use std::os::unix::{fs::MetadataExt, net::UnixListener};
 
-        let root = tempfile::tempdir().unwrap();
+        // macOS's default temporary directory can exceed sockaddr_un's limit.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let uid = root.path().metadata().unwrap().uid();
         let private = root.path().join(format!("chan-control-{uid}"));
         std::fs::create_dir(&private).unwrap();
