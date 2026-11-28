@@ -4,6 +4,31 @@ This file records notable development history and design decisions. Reference do
 
 ## Unreleased
 
+### WhatsApp bridge fixes
+
+Make the pair, enable, bind, allowlist, `/agent`, and reply path work end to end.
+
+- Discover chats in a bounded in-memory registry merged into `whatsapp_chats`. An unrecorded chat adds nothing to `settings.json` or `chats/`, including its LID mapping; the library's `session.db` still holds protocol state for peers.
+- Forward `reply` entries and approval notices, which were dropped while the watermark moved past them. Track passed `progress` entries so one re-emitted as the final reply arrives exactly once with `reply_progress` on or off. Persist the cursor and each entry's chunk position so a retry never repeats an accepted chunk. Retry with capped exponential backoff that new output cannot shorten and rate-limit the error log. Classify send errors: only a refusal of the request itself counts, and after 8 in a row the entry is skipped with a `forward_failed` log record.
+- Normalize linked-device senders (`number:12@s.whatsapp.net`, `lid:7@lid`) for the allowlist and LID table. Show a LID sender that stays unresolved in the panel. Keep each LID on one number. Resolve a phone number only from `@s.whatsapp.net`; deny bot, hosted, broadcast, and other servers, and any jid that does not render back exactly.
+- Replace the forward cursor on rebinding and recover from a watermark that names nothing in the conversation, or a bound chat with no cursor, without replaying the backlog. A binding epoch stops a forwarder outliving a rebind or unbind from sending or writing onto the new binding, and a binding change retires the old task at once.
+- Report the linked account for restored sessions and add a `reconnecting` status. Stop on events the client does not recover from, so the panel no longer claims to be working. A server logout leads to re-pairing, and unpairing or re-pairing removes the SQLite `-wal` and `-shm` files, which otherwise kept recent device keys on disk, after a wait of a few seconds at most for the old client to close its database.
+- Add `command_max_age_secs` (default 300). Older commands, and commands stamped more than 60 seconds ahead, are logged and refused with a debounced auto-reply naming which it was.
+- Handle inbound events inline without waiting: observe every chat in the bounded registry, queue only recorded chats under a count and byte bound, count drops in `inbound_dropped`, and keep connection events on their own channel. Bound media downloads by time and size while streaming, and stop replies from waiting on a disconnected client.
+- Rebuild the seen-id window from chat logs when a chat opens, tolerating a torn last line, so a redelivered message does not run again after a restart. A failed log write no longer marks its id as seen.
+- Warn in the panel when a group chat is bound.
+- Make the LID table an operator-controlled identity pin, so a stale or replayed mapping cannot give a number to its previous holder. A first pin comes only from a live stanza stating the LID and number, never from an offline stanza or the library alone, and nothing automatic changes or releases a pin on a listed number. A contradiction is denied as `identity_changed` and keeps the pin; a failed lookup or an unreadable stated number is denied as `sender_unverified`. A pin on an unlisted number is not authoritative and gives way to a live statement of another number. A phone-addressed sender on a pinned number is held to the pin too. An operator accepts a new identity by removing and re-adding the number, or with **Trust this sender** (`whatsapp_trust_sender`), which pins a LID to a number the operator typed and also covers senders with no stated number and no library mapping. Add a read-only `whatsapp_allowlist` op, and stop `whatsapp_allow` from rewriting `settings.json` when nothing changes.
+
+### WhatsApp activity watcher
+
+Add a view-only record of the connection and of every message the linked device can see, with what the bridge decided about each.
+
+- Keep a bounded in-memory ring per chat and one for connection events: `watch_events_per_chat` events (default 200), 256 chats, 32 MiB overall, 4 KiB of text per message. Nothing reaches disk or stderr, unrecorded chats still add nothing to `settings.json` or `chats/`, and media is never downloaded for the view.
+- Report each routing decision against the sequence number of its message event, because a sender chooses message ids: ignored, logged, denied, unresolved LID, unverified sender, changed identity, not a command, stale, future-dated, duplicate, unbound, no agent, dispatched, answered, cancelled, status replied, queue dropped, and failed. Report outbound forwards, retries, waits for a connection, skips, unblocks, and auto-replies, and mark a chat blocked while its forwarder is stuck on an entry.
+- Add an Activity view to the WhatsApp panel with connection state, counters, a chat list, and per-chat feeds that keep the reading position. Control sockets receive events only while subscribed, recover from a lag or reconnect by sequence number, and never replay a feed request on a new socket. The browser holds full text only for the open chat, within a byte budget, so a busy record stays usable on a phone.
+- Add `whatsapp watch` and `whatsapp status`, attached through a private Unix socket under the bridge root that discards client input and takes no lock from the CLI. Neutralize controls, bidi, format characters, and blank fillers in formatted output and in `--json`, keeping zero-width joiners and the three subdivision flags so emoji display normally. Add `--after` and `--boot` to resume, print gaps, exit when the output's reader leaves even on an idle bridge, and exit nonzero when the session is lost.
+- Label groups from one `get_participating` query per linked session, in memory only.
+
 ## 2026-11-11
 
 ### v0.4.0

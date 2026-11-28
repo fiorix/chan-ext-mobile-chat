@@ -12,10 +12,13 @@
 //! Rotation shifts `log.N.jsonl` to `log.N+1` on whole-record boundaries,
 //! keeps `log_keep` files, and always writes a single oversized record whole;
 //! the next append after an oversized record rotates.
+//!
+//! The seen-id window survives a restart without a state file of its own: the
+//! first time a chat opens in a process it is rebuilt from that chat's logs.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -65,7 +68,8 @@ pub struct LogRecord {
     pub media: Option<MediaRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted_id: Option<String>,
-    /// Bridge traffic origin (`"agent"`); absent for a human's own messages.
+    /// Bridge traffic origin: `"agent"`, or `"forward_failed"` for a note that
+    /// an entry was given up on; absent for a human's own messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +210,7 @@ impl ChatStore {
         {
             settings.set_dir(jid, &name)?;
         }
+        self.hydrate_seen(jid, &dir);
         self.dirs.insert(jid.to_string(), dir.clone());
         Ok(ChatDir {
             dir,
@@ -247,6 +252,7 @@ impl ChatStore {
                 jid
             );
         }
+        self.hydrate_seen(jid, &dir);
         self.dirs.insert(jid.to_string(), dir.clone());
         Ok(Some(ChatDir {
             dir,
@@ -256,19 +262,53 @@ impl ChatStore {
         }))
     }
 
+    /// Rebuild a chat's seen-id window from its logs, newest first, the first
+    /// time the chat opens in this process. Lines that do not parse, such as
+    /// one torn by a crash, are skipped: that message was never fully recorded,
+    /// so a redelivery of it is new. An unreadable log only narrows the window.
+    fn hydrate_seen(&mut self, jid: &str, dir: &Path) {
+        #[derive(Deserialize)]
+        struct RecordId {
+            id: String,
+        }
+        if self.seen.contains_key(jid) {
+            return;
+        }
+        let mut ids = Vec::new();
+        let rotated = (1..=self.log_keep).map(|n| dir.join(format!("log.{n}.jsonl")));
+        for path in std::iter::once(dir.join("log.jsonl")).chain(rotated) {
+            if ids.len() >= SEEN_WINDOW {
+                break;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let lines = bytes.rsplit(|byte| *byte == b'\n');
+            for line in lines.filter(|line| !line.is_empty()) {
+                if let Ok(record) = serde_json::from_slice::<RecordId>(line) {
+                    ids.push(record.id);
+                    if ids.len() >= SEEN_WINDOW {
+                        break;
+                    }
+                }
+            }
+        }
+        ids.reverse();
+        self.seen.insert(jid.to_string(), ids.into());
+    }
+
     /// Append a record to the chat's `log.jsonl`, rotating first when the
     /// append would pass `log_max_bytes`. Returns `false` without writing when
-    /// the message id was already seen in this chat.
+    /// the message id was already seen in this chat. The id counts as seen
+    /// only once its line is written, so a failed write can be redelivered.
     pub fn append(&mut self, jid: &str, record: &LogRecord) -> Result<bool> {
-        let window = self.seen.entry(jid.to_string()).or_default();
-        if window.contains(&record.id) {
+        if self
+            .seen
+            .get(jid)
+            .is_some_and(|window| window.contains(&record.id))
+        {
             return Ok(false);
         }
-        if window.len() >= SEEN_WINDOW {
-            window.pop_front();
-        }
-        window.push_back(record.id.clone());
-
         let dir = self
             .dirs
             .get(jid)
@@ -281,12 +321,21 @@ impl ChatStore {
         if len > 0 && len + line.len() as u64 > self.log_max_bytes {
             self.rotate(&dir)?;
         }
+        // A torn tail would otherwise swallow this record into its line.
+        if ends_mid_line(&log) {
+            line.insert(0, b'\n');
+        }
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
             .with_context(|| format!("appending {}", log.display()))?;
         file.write_all(&line)?;
+        let window = self.seen.entry(jid.to_string()).or_default();
+        if window.len() >= SEEN_WINDOW {
+            window.pop_front();
+        }
+        window.push_back(record.id.clone());
         Ok(true)
     }
 
@@ -309,6 +358,19 @@ impl ChatStore {
         }
         Ok(())
     }
+}
+
+/// Whether a log's last byte is something other than a newline, the mark of a
+/// write that did not complete. A missing or empty file is not torn.
+fn ends_mid_line(log: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(log) else {
+        return false;
+    };
+    if file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// `<slug>` is the display name lowercased to ASCII alphanumerics and
@@ -653,6 +715,114 @@ mod tests {
             "the duplicate must be skipped"
         );
         assert_eq!(read_lines(&chat.dir.join("log.jsonl")).len(), 1);
+    }
+
+    #[test]
+    fn the_seen_window_survives_a_restart_including_rotated_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("whatsapp");
+        let jid = "5511@s.whatsapp.net";
+        let first = record("id-1", jid, "one");
+        let max = line(&first).len() as u64;
+        let mut before = store(&root, max, 3);
+        let mut index = settings(&root);
+        open(&mut before, &mut index, jid, "Alex");
+        assert!(before.append(jid, &first).unwrap());
+        assert!(before.append(jid, &record("id-2", jid, "two")).unwrap());
+        drop(before);
+
+        let mut after = store(&root, max, 3);
+        open(&mut after, &mut index, jid, "Alex");
+        assert!(
+            !after.append(jid, &first).unwrap(),
+            "rotated log rehydrates"
+        );
+        assert!(!after.append(jid, &record("id-2", jid, "two")).unwrap());
+        assert!(after.append(jid, &record("id-3", jid, "three")).unwrap());
+
+        // Reopening through the forwarder's path rehydrates too.
+        let mut reopened = store(&root, max, 3);
+        reopened.reopen(&mut index, jid).unwrap().unwrap();
+        assert!(!reopened.append(jid, &record("id-3", jid, "three")).unwrap());
+    }
+
+    #[test]
+    fn rehydration_keeps_only_the_newest_window_of_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("whatsapp");
+        let jid = "5511@s.whatsapp.net";
+        let mut index = settings(&root);
+        let mut before = store(&root, u64::MAX, 3);
+        let chat = open(&mut before, &mut index, jid, "Alex");
+        let mut bytes = Vec::new();
+        for n in 0..SEEN_WINDOW + 5 {
+            bytes.extend(line(&record(&format!("id-{n}"), jid, "x")));
+        }
+        fs::write(chat.dir.join("log.jsonl"), bytes).unwrap();
+
+        let mut after = store(&root, u64::MAX, 3);
+        open(&mut after, &mut index, jid, "Alex");
+        assert_eq!(after.seen[jid].len(), SEEN_WINDOW);
+        assert_eq!(after.seen[jid].front().unwrap(), "id-5");
+        assert_eq!(
+            after.seen[jid].back().unwrap(),
+            &format!("id-{}", SEEN_WINDOW + 4)
+        );
+    }
+
+    #[test]
+    fn a_torn_last_line_neither_blocks_rehydration_nor_swallows_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("whatsapp");
+        let jid = "5511@s.whatsapp.net";
+        let whole = record("id-1", jid, "complete");
+        let torn = record("id-torn", jid, "cut off");
+        let mut index = settings(&root);
+        let mut before = store(&root, 1024 * 1024, 3);
+        let chat = open(&mut before, &mut index, jid, "Alex");
+        let mut bytes = line(&whole);
+        let partial = line(&torn);
+        bytes.extend(&partial[..partial.len() / 2]);
+        fs::write(chat.dir.join("log.jsonl"), bytes).unwrap();
+
+        let mut after = store(&root, 1024 * 1024, 3);
+        open(&mut after, &mut index, jid, "Alex");
+        assert!(!after.append(jid, &whole).unwrap());
+        assert!(
+            after.append(jid, &torn).unwrap(),
+            "a message whose record was torn was never logged"
+        );
+        let raw = fs::read_to_string(chat.dir.join("log.jsonl")).unwrap();
+        let parsed: Vec<LogRecord> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(
+            parsed,
+            vec![whole, torn],
+            "the new record keeps its own line"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_not_treated_as_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("whatsapp");
+        let jid = "5511@s.whatsapp.net";
+        let mut store = store(&root, 1024 * 1024, 3);
+        let mut index = settings(&root);
+        let chat = open(&mut store, &mut index, jid, "Alex");
+        let log = chat.dir.join("log.jsonl");
+        fs::create_dir(&log).unwrap();
+        let message = record("id-1", jid, "retry me");
+        assert!(store.append(jid, &message).is_err());
+
+        fs::remove_dir(&log).unwrap();
+        assert!(
+            store.append(jid, &message).unwrap(),
+            "the retry must write, not be skipped as seen"
+        );
+        assert_eq!(read_lines(&log), vec![message]);
     }
 
     #[test]

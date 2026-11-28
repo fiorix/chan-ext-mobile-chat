@@ -30,6 +30,7 @@ const ui = Object.fromEntries(
     "load-errors",
     "whatsapp",
     "whatsapp-body",
+    "whatsapp-activity",
     "chat",
     "detail",
     "connect-agent",
@@ -71,8 +72,12 @@ const state = {
   waAllow: null,
   waNumber: "",
   waTimer: null,
+  waPoll: null,
+  waRenderPending: false,
   waChatsLoading: false,
   waAllowLoading: false,
+  waTrust: new Map(),
+  waActivity: newActivity(),
 };
 const phases = {
   starting: "Starting agent",
@@ -90,6 +95,49 @@ const id = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
+
+// Function declarations hoist, so `state` above can call these.
+function newActivityChat(jid) {
+  return {
+    jid,
+    kind: "chat",
+    name: null,
+    preview: "",
+    lastAt: 0,
+    lastSeq: 0,
+    blocked: null,
+    rows: [],
+    bySeq: new Map(),
+    seen: new Set(),
+    bytes: 0,
+    scroll: null,
+    listNode: null,
+    listDirty: true,
+  };
+}
+
+function newActivity() {
+  return {
+    open: false,
+    subscribed: false,
+    subscribing: false,
+    recovering: false,
+    recoverAgain: false,
+    held: null,
+    boot: null,
+    chats: new Map(),
+    system: newActivityChat("system"),
+    lastSeq: 0,
+    countedThrough: 0,
+    gap: false,
+    messages: 0,
+    outcomes: {},
+    selected: null,
+    unseen: 0,
+    frame: null,
+    nodes: null,
+  };
+}
 
 function notice(message = "") {
   ui.notice.textContent = message;
@@ -129,6 +177,7 @@ function connect() {
           socket.send(JSON.stringify(pending.payload));
       }
       if (state.dirty && !state.saving) scheduleSave();
+      syncWhatsappActivity();
     } catch (error) {
       notice(error.message);
     }
@@ -155,13 +204,34 @@ function connect() {
       // WhatsApp status pushes carry no "type"; they are the whatsapp_status
       // payload itself.
       applyWhatsappStatus(message);
+      syncWhatsappActivity();
+    } else if (message.type === "whatsapp_watch") {
+      receiveActivityEvent(message.event);
+    } else if (message.type === "whatsapp_watch_lagged") {
+      recoverActivity();
     }
   });
   socket.addEventListener("close", () => {
     if (state.socket !== socket) return;
     state.connected = false;
+    // The server's feed died with this socket.
+    state.waActivity.subscribed = false;
+    state.waActivity.held = null;
     for (const [key, pending] of state.pending) {
-      if (["hello", "peek", "history", "models"].includes(pending.payload.op)) {
+      // A watch request belongs to this socket's feed, and replaying one on
+      // the next socket would subscribe it behind the view's back. A trust
+      // decision is the operator's to repeat, never something to resend.
+      if (
+        [
+          "hello",
+          "peek",
+          "history",
+          "models",
+          "whatsapp_watch",
+          "whatsapp_watch_backfill",
+          "whatsapp_trust_sender",
+        ].includes(pending.payload.op)
+      ) {
         state.pending.delete(key);
         pending.reject(
           new Error("Connection lost. Please try again after reconnecting."),
@@ -304,6 +374,7 @@ function renderHeader() {
   }
   renderModels();
   renderSaved();
+  syncWhatsappActivity();
 }
 
 function modelOptions(select, models, selected, defaultLabel) {
@@ -435,9 +506,75 @@ async function attach(conversationId) {
 }
 
 function applyWhatsappStatus(status) {
+  // A QR rotation or a move between linked and unlinked must always show.
+  const sameView =
+    !!state.whatsapp &&
+    whatsappLinked(state.whatsapp) &&
+    whatsappLinked(status);
   state.whatsapp = status;
-  if (status.state === "connected") refreshWhatsappData();
-  renderWhatsapp();
+  if (whatsappLinked(status)) refreshWhatsappData();
+  syncWhatsappPoll();
+  if (sameView) renderWhatsappUnlessEditing();
+  else renderWhatsapp();
+}
+
+// Background updates wait for the next poll tick while a field has focus.
+function renderWhatsappUnlessEditing() {
+  if (whatsappEditing()) state.waRenderPending = true;
+  else renderWhatsapp();
+}
+
+// No event announces a newly seen chat, so the open panel polls for one.
+function syncWhatsappPoll() {
+  const linked = !!state.whatsapp && whatsappLinked(state.whatsapp);
+  if (linked && !state.waPoll) {
+    state.waPoll = setInterval(pollWhatsappChats, 5000);
+  } else if (!linked && state.waPoll) {
+    clearInterval(state.waPoll);
+    state.waPoll = null;
+  }
+}
+
+// Rendering replaces the panel, which would drop focus or close an open picker.
+function whatsappEditing() {
+  const active = document.activeElement;
+  return (
+    !!active &&
+    ui["whatsapp-body"].contains(active) &&
+    ["INPUT", "SELECT", "TEXTAREA"].includes(active.tagName)
+  );
+}
+
+async function pollWhatsappChats() {
+  if (
+    document.hidden ||
+    ui.welcome.hidden ||
+    !state.connected ||
+    state.waChatsLoading ||
+    whatsappEditing()
+  )
+    return;
+  state.waChatsLoading = true;
+  try {
+    const { chats } = await request("whatsapp_chats");
+    if (whatsappEditing()) return;
+    if (
+      state.waRenderPending ||
+      JSON.stringify(chats) !== JSON.stringify(state.waChats)
+    ) {
+      state.waChats = chats;
+      renderWhatsapp();
+    }
+  } catch {
+    // The next tick retries; a dropped socket has its own notice.
+  } finally {
+    state.waChatsLoading = false;
+  }
+}
+
+// A reconnecting session is still linked: its chats and allowlist stay usable.
+function whatsappLinked(status) {
+  return status.state === "connected" || status.state === "reconnecting";
 }
 
 function refreshWhatsappData() {
@@ -456,29 +593,25 @@ async function refreshWhatsappChats() {
   } finally {
     state.waChatsLoading = false;
   }
-  renderWhatsapp();
+  renderWhatsappUnlessEditing();
 }
 
 async function refreshWhatsappAllow() {
   if (state.waAllowLoading || !state.connected) return;
   state.waAllowLoading = true;
   try {
-    // No read-only op exists; removing a number that is not listed is a
-    // no-op whose reply carries the full allowlist.
-    const result = await request("whatsapp_allow", {
-      number: "0",
-      allow: false,
-    });
+    const result = await request("whatsapp_allowlist");
     state.waAllow = result.allow;
   } catch (error) {
     notice(error.message);
   } finally {
     state.waAllowLoading = false;
   }
-  renderWhatsapp();
+  renderWhatsappUnlessEditing();
 }
 
 function renderWhatsapp() {
+  state.waRenderPending = false;
   clearInterval(state.waTimer);
   state.waTimer = null;
   const body = ui["whatsapp-body"];
@@ -505,13 +638,13 @@ function renderWhatsapp() {
     body.append(note);
     return;
   }
-  if (status.state === "connected") renderWhatsappConnected(body, status);
+  if (whatsappLinked(status)) renderWhatsappConnected(body, status);
   else renderWhatsappPairing(body, status);
 }
 
 function renderWhatsappPairing(body, status) {
   const offline = !state.connected;
-  if (status.state === "error" && status.error) {
+  if (status.error) {
     const error = document.createElement("p");
     error.className = "wa-error";
     error.textContent = status.error;
@@ -551,7 +684,12 @@ function renderWhatsappPairing(body, status) {
         1000,
       );
     }
-  } else if (status.state !== "error") {
+  } else if (status.state === "unlinked") {
+    const unlinked = document.createElement("p");
+    unlinked.className = "muted";
+    unlinked.textContent = "Not linked. Press Regenerate to get a pairing code.";
+    body.append(unlinked);
+  } else if (!status.error) {
     const pending = document.createElement("p");
     pending.className = "muted";
     pending.textContent = "Generating pairing code...";
@@ -617,10 +755,24 @@ function fallbackCopy(text, done) {
 
 function renderWhatsappConnected(body, status) {
   const offline = !state.connected;
+  if (status.state === "reconnecting") {
+    const note = document.createElement("p");
+    note.className = "wa-warning";
+    note.textContent = status.error
+      ? `Reconnecting to WhatsApp (${status.error})...`
+      : "Reconnecting to WhatsApp...";
+    body.append(note);
+  }
+  if (status.inbound_dropped > 0) {
+    const dropped = document.createElement("p");
+    dropped.className = "wa-warning";
+    dropped.textContent = `${status.inbound_dropped} recorded message(s) were dropped because routing fell behind.`;
+    body.append(dropped);
+  }
   const linked = document.createElement("p");
   const who = status.push_name
     ? `${status.push_name} (${status.jid})`
-    : status.jid;
+    : status.jid || "this account";
   linked.textContent = `Linked: ${who}`;
   const unlink = document.createElement("button");
   unlink.type = "button";
@@ -726,7 +878,147 @@ function whatsappChatNode(chat) {
   );
   controls.append(record, select);
   row.append(head, controls);
+  if (chat.conversation && chat.jid.endsWith("@g.us")) {
+    const warning = document.createElement("p");
+    warning.className = "wa-warning";
+    warning.textContent =
+      "Group chat: everything the agent says in this conversation goes to the whole group.";
+    row.append(warning);
+  }
+  if (chat.unresolved_lid) {
+    const unresolved = document.createElement("p");
+    unresolved.className = "wa-warning";
+    const lid = activityText(chat.unresolved_lid);
+    unresolved.textContent = chat.identity_changed
+      ? `Identity changed: sender ${lid} does not match the identity pinned for its number, so its commands are ignored. If you know who this is, use Trust this sender.`
+      : chat.record
+        ? `Unresolved LID sender ${lid}: no live message has stated a phone number for it, so the allowlist cannot match it and its commands are ignored. If you know who this is, use Trust this sender.`
+        : `Unresolved LID sender ${lid}: the allowlist cannot match it until a live message in a recorded chat states its number, or you use Trust this sender.`;
+    row.append(
+      unresolved,
+      whatsappTrustNode(
+        `chat:${chat.jid}:${chat.unresolved_lid}`,
+        chat.unresolved_lid,
+        chat.sender_name,
+        renderWhatsapp,
+      ),
+    );
+  }
   return row;
+}
+
+// Accepting a sender is the operator's call. The number is typed here and is
+// never filled in from anything the sender controls, and the push name is shown
+// only as an unverified hint.
+function whatsappTrustNode(key, lid, pushName, rerender) {
+  const box = document.createElement("div");
+  box.className = "wa-trust";
+  const trust = state.waTrust.get(key);
+  const update = (next) => {
+    state.waTrust.delete(key);
+    if (next) state.waTrust.set(key, next);
+    while (state.waTrust.size > 64)
+      state.waTrust.delete(state.waTrust.keys().next().value);
+    rerender();
+  };
+  const button = (label, action, className = "") => {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.textContent = label;
+    node.className = className;
+    node.disabled = !state.connected || state.busy.has(`wa-trust-${lid}`);
+    node.addEventListener("click", action);
+    return node;
+  };
+  const line = (text, className = "muted") => {
+    const node = document.createElement("p");
+    node.className = className;
+    node.textContent = text;
+    return node;
+  };
+  if (!trust) {
+    box.append(
+      button("Trust this sender", () => update({ step: "enter", number: "" })),
+    );
+    return box;
+  }
+  if (trust.step === "done") {
+    box.append(
+      line(`Trusted: ${activityText(lid)} is pinned to +${trust.number}.`),
+    );
+    if (trust.warning) box.append(line(trust.warning, "wa-warning"));
+    return box;
+  }
+  box.append(
+    line(`LID: ${activityText(lid)}`, "wa-trust-lid"),
+    line(
+      pushName
+        ? `Push name (unverified, set by the sender): ${activityText(pushName)}`
+        : "No push name.",
+    ),
+  );
+  if (trust.step === "confirm") {
+    box.append(
+      line(
+        `Allow +${trust.number.replace(/^\+/, "")} to drive agents from this LID? Check the number with the person first. This replaces any identity pinned for that number.`,
+      ),
+    );
+    const actions = document.createElement("div");
+    actions.className = "wa-trust-actions";
+    actions.append(
+      button(
+        "Confirm",
+        () =>
+          busy(`wa-trust-${lid}`, async () => {
+            const result = await request("whatsapp_trust_sender", {
+              lid,
+              number: trust.number,
+            });
+            state.waAllow = result.allow;
+            update({
+              step: "done",
+              number: result.number,
+              warning: result.warning,
+            });
+            if (result.warning) notice(result.warning);
+            await refreshWhatsappChats();
+          }),
+        "primary",
+      ),
+      button("Back", () => update({ ...trust, step: "enter" })),
+    );
+    box.append(actions);
+    return box;
+  }
+  const form = document.createElement("form");
+  form.className = "wa-allow-form";
+  const input = document.createElement("input");
+  input.type = "tel";
+  input.inputMode = "tel";
+  input.autocomplete = "off";
+  input.placeholder = "Number you verified, e.g. +44 7700 900123";
+  input.setAttribute("aria-label", "Phone number for this sender");
+  input.value = trust.number;
+  input.addEventListener("input", () => {
+    trust.number = input.value;
+  });
+  const review = document.createElement("button");
+  review.type = "submit";
+  review.textContent = "Review";
+  form.append(input, review);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const number = trust.number.replace(/[\s().-]/g, "");
+    if (!/^\+?[1-9][0-9]{6,14}$/.test(number)) {
+      update({ ...trust, error: "Enter the full international number." });
+      return;
+    }
+    update({ step: "confirm", number });
+  });
+  box.append(form);
+  if (trust.error) box.append(line(trust.error, "wa-warning"));
+  box.append(button("Cancel", () => update(null)));
+  return box;
 }
 
 function whatsappAllowNode() {
@@ -737,7 +1029,8 @@ function whatsappAllowNode() {
   subtitle.textContent = "Allowlist";
   const hint = document.createElement("p");
   hint.className = "muted";
-  hint.textContent = "Allowed numbers can drive the bound agent with /agent.";
+  hint.textContent =
+    "Allowed numbers can drive the bound agent with /agent. Each is pinned to the first WhatsApp identity seen for it. If a number moves to a new account, remove it and add it again to accept the new one.";
   section.append(subtitle, hint);
   const list = document.createElement("div");
   if (state.waAllow === null) {
@@ -808,6 +1101,985 @@ function whatsappAllowNode() {
   });
   section.append(form);
   return section;
+}
+
+// The Activity view. Everything in an event is chosen by whoever sent the
+// message, so it reaches the page through textContent only, after making
+// controls and bidi overrides visible. Only the open chat keeps its messages:
+// every other chat is a one-line summary, so a phone stays usable with the
+// whole record busy, and opening a chat asks the server for its history.
+const ACTIVITY_MAX_ROWS = 500;
+const ACTIVITY_MAX_BYTES = 4 * 1024 * 1024;
+const ACTIVITY_MAX_CHATS = 256;
+const ACTIVITY_MAX_HELD = 256;
+const ACTIVITY_PREVIEW_BYTES = 120;
+const ACTIVITY_LABELS = {
+  ignored: ["not recorded", ""],
+  logged: ["logged", "good"],
+  sender_denied: ["sender denied", "bad"],
+  unresolved_lid: ["unresolved LID", "bad"],
+  sender_unverified: ["sender unverified", "bad"],
+  identity_changed: ["identity changed", "bad"],
+  not_command: ["not a command", ""],
+  stale: ["stale", "bad"],
+  future_dated: ["future-dated", "bad"],
+  duplicate: ["duplicate", ""],
+  unbound: ["unbound", "bad"],
+  no_agent: ["no agent", "bad"],
+  dispatched: ["dispatched", "good"],
+  answered: ["answered", "good"],
+  cancelled: ["cancelled", "good"],
+  nothing_to_cancel: ["nothing to cancel", ""],
+  status_replied: ["status replied", "good"],
+  queue_dropped: ["dropped: queue full", "bad"],
+  failed: ["failed", "bad"],
+  forwarded: ["forwarded", "good"],
+  retrying: ["retrying", "bad"],
+  waiting: ["waiting for connection", "bad"],
+  skipped: ["skipped", "bad"],
+  unblocked: ["unblocked", ""],
+  auto_reply: ["auto-reply", ""],
+};
+// Unicode's Cf, line and paragraph separators, other default-ignorable code
+// points, and blank letters. Emoji need variation selectors and the joiners
+// U+200C and U+200D, which are outside this table, and tag characters, which
+// pass only as one of the flags in ACTIVITY_TAG_FLAGS. The CLI keeps the same table in watch.rs,
+// and the panel test holds them equal.
+const ACTIVITY_HIDDEN = [
+  [0x00ad, 0x00ad],
+  [0x034f, 0x034f],
+  [0x0600, 0x0605],
+  [0x061c, 0x061c],
+  [0x06dd, 0x06dd],
+  [0x070f, 0x070f],
+  [0x0890, 0x0891],
+  [0x08e2, 0x08e2],
+  [0x115f, 0x1160],
+  [0x17b4, 0x17b5],
+  [0x180b, 0x180f],
+  [0x200b, 0x200b],
+  [0x200e, 0x200f],
+  [0x2028, 0x202e],
+  [0x2060, 0x206f],
+  [0x2800, 0x2800],
+  [0x3164, 0x3164],
+  [0xfeff, 0xfeff],
+  [0xffa0, 0xffa0],
+  [0xfff0, 0xfffb],
+  [0x110bd, 0x110bd],
+  [0x110cd, 0x110cd],
+  [0x13430, 0x1343f],
+  [0x1bca0, 0x1bca3],
+  [0x1d173, 0x1d17a],
+  [0xe0000, 0xe0fff],
+  [0xf0000, 0x10ffff],
+];
+
+const ACTIVITY_TAG_FLAGS = ["gbeng", "gbsct", "gbwls"];
+
+function activityHidden(code) {
+  if (code < 0x7f) return code < 0x20 && code !== 0x09 && code !== 0x0a;
+  if (code <= 0x9f) return true;
+  let low = 0;
+  let high = ACTIVITY_HIDDEN.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const [start, end] = ACTIVITY_HIDDEN[middle];
+    if (code < start) high = middle - 1;
+    else if (code > end) low = middle + 1;
+    else return true;
+  }
+  return false;
+}
+
+// The UTF-16 length of the flag tags at `start`, through their terminator; 0
+// unless they spell one of the subdivision flags Unicode recommends. Tags spell
+// ASCII invisibly, so any looser rule lets a run of flags carry hidden text. A
+// sequence cut off by truncation has no terminator, so its tags stay escaped.
+function activityEmojiTags(text, start) {
+  for (const flag of ACTIVITY_TAG_FLAGS) {
+    let tags = "";
+    for (const c of flag)
+      tags += String.fromCodePoint(0xe0000 + c.codePointAt(0));
+    tags += String.fromCodePoint(0xe007f);
+    if (text.startsWith(tags, start)) return tags.length;
+  }
+  return 0;
+}
+
+function activityText(value) {
+  const text = String(value ?? "");
+  let out = "";
+  for (let at = 0; at < text.length; ) {
+    const code = text.codePointAt(at);
+    const c = String.fromCodePoint(code);
+    at += c.length;
+    if (code === 0x1f3f4) {
+      const tags = activityEmojiTags(text, at);
+      out += c + text.slice(at, at + tags);
+      at += tags;
+    } else {
+      out += activityHidden(code) ? `[U+${code.toString(16).toUpperCase()}]` : c;
+    }
+  }
+  return out;
+}
+
+// At most the preview's bytes of UTF-8, on a character boundary.
+function activityClip(value) {
+  const text = String(value ?? "");
+  if (text.length * 3 <= ACTIVITY_PREVIEW_BYTES) return text;
+  let bytes = 0;
+  let out = "";
+  for (const c of text.slice(0, ACTIVITY_PREVIEW_BYTES + 1)) {
+    const code = c.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes > ACTIVITY_PREVIEW_BYTES) break;
+    out += c;
+  }
+  return out;
+}
+
+function activityBadge(label, tone = "") {
+  const badge = document.createElement("span");
+  badge.className = "wa-badge";
+  if (tone) badge.dataset.tone = tone;
+  badge.textContent = label;
+  return badge;
+}
+
+function activityOutcomeBadge(outcome, detail) {
+  const [label, tone] = ACTIVITY_LABELS[outcome] || [activityText(outcome), ""];
+  const badge = activityBadge(label, tone);
+  if (detail) badge.title = activityText(detail);
+  return badge;
+}
+
+function activityTime(at) {
+  return typeof at === "number" && at > 0
+    ? new Date(at * 1000).toLocaleTimeString()
+    : "";
+}
+
+function activityAvailable() {
+  const status = state.whatsapp;
+  return !!status && status.state !== "disabled" && status.state !== "locked";
+}
+
+// A feed exists only while someone is looking at it.
+function syncWhatsappActivity() {
+  const activity = state.waActivity;
+  const container = ui["whatsapp-activity"];
+  const available = activityAvailable();
+  if (container.hidden === available) container.hidden = !available;
+  if (available && !activity.nodes) buildActivity();
+  const wanted =
+    available &&
+    activity.open &&
+    state.connected &&
+    !ui.welcome.hidden &&
+    !document.hidden;
+  if (wanted && !activity.subscribed && !activity.subscribing)
+    subscribeActivity();
+  else if (!wanted && activity.subscribed && state.connected) {
+    activity.subscribed = false;
+    activity.held = null;
+    request("whatsapp_watch", { subscribe: false }).catch(() => {});
+  }
+}
+
+async function subscribeActivity() {
+  const activity = state.waActivity;
+  activity.subscribing = true;
+  activity.held = [];
+  try {
+    const overview = await request("whatsapp_watch", { subscribe: true });
+    activity.subscribed = true;
+    // After an extension restart the numbering begins anew.
+    const resuming = activity.boot === overview.boot && activity.lastSeq > 0;
+    if (activity.boot !== overview.boot) resetActivity();
+    activity.boot = overview.boot;
+    applyActivityOverview(overview);
+    if (resuming) {
+      await backfillActivity();
+    } else {
+      activity.lastSeq = Math.max(activity.lastSeq, overview.head_seq);
+      releaseHeldActivity();
+    }
+    const system = await request("whatsapp_watch_backfill", { system: true });
+    for (const event of system.events) addActivityEvent(activity.system, event);
+    const current = activityCurrent();
+    if (current) await loadActivityChat(current);
+  } catch (error) {
+    activity.held = null;
+    // A closed socket resubscribes by itself when it reopens.
+    if (state.connected) notice(error.message);
+  } finally {
+    activity.subscribing = false;
+  }
+  // A frame lost while subscribing is still waiting for its recovery.
+  if (activity.subscribed && (activity.held || activity.recoverAgain))
+    recoverActivity();
+  scheduleActivityRender();
+  syncWhatsappActivity();
+}
+
+function resetActivity() {
+  const activity = state.waActivity;
+  activity.chats = new Map();
+  activity.system = newActivityChat("system");
+  activity.lastSeq = 0;
+  activity.countedThrough = 0;
+  activity.gap = false;
+  activity.messages = 0;
+  activity.outcomes = {};
+  activity.selected = null;
+  activity.unseen = 0;
+  if (activity.nodes) {
+    activity.nodes.feed.replaceChildren();
+    activity.nodes.list.replaceChildren();
+  }
+}
+
+function applyActivityOverview(overview) {
+  const activity = state.waActivity;
+  activity.messages = overview.messages;
+  activity.outcomes = { ...overview.outcomes };
+  activity.countedThrough = overview.head_seq;
+  const known = new Set(overview.chats.map((summary) => summary.jid));
+  for (const jid of activity.chats.keys()) {
+    if (!known.has(jid) && jid !== activity.selected) activity.chats.delete(jid);
+  }
+  for (const summary of overview.chats) {
+    const chat = activityChat(summary.jid);
+    chat.kind = summary.kind;
+    chat.name = summary.name ?? chat.name;
+    chat.preview = activityClip(summary.preview);
+    chat.lastAt = summary.last_at;
+    chat.lastSeq = Math.max(chat.lastSeq, summary.last_seq);
+    chat.blocked = summary.blocked ?? null;
+    chat.listDirty = true;
+  }
+}
+
+function releaseHeldActivity() {
+  const activity = state.waActivity;
+  const held = activity.held || [];
+  activity.held = null;
+  for (const event of held) applyActivityEvent(event);
+}
+
+// Live frames wait while a backfill runs, so events apply in order. Returns
+// whether the server no longer has everything after our position.
+async function backfillActivity() {
+  const activity = state.waActivity;
+  activity.held ||= [];
+  const after = activity.lastSeq;
+  const result = await request("whatsapp_watch_backfill", { after });
+  if (result.gap && after > 0) activity.gap = true;
+  for (const event of result.events) applyActivityEvent(event);
+  releaseHeldActivity();
+  return !!result.gap;
+}
+
+async function recoverActivity() {
+  const activity = state.waActivity;
+  if (activity.recovering || activity.subscribing) {
+    // What was lost may be newer than the backfill already out.
+    activity.recoverAgain = true;
+    return;
+  }
+  if (!activity.subscribed) return;
+  activity.recovering = true;
+  activity.recoverAgain = false;
+  try {
+    const gap = await backfillActivity();
+    const current = activityCurrent();
+    if (gap && current) await loadActivityChat(current);
+  } catch {
+    activity.held = null;
+    if (state.connected) activity.gap = true;
+  } finally {
+    activity.recovering = false;
+  }
+  if (activity.recoverAgain) recoverActivity();
+  scheduleActivityRender();
+}
+
+function receiveActivityEvent(event) {
+  const activity = state.waActivity;
+  if (!activity.subscribed && !activity.subscribing) return;
+  if (activity.held) {
+    activity.held.push(event);
+    // Dropping the oldest leaves a jump, which the next frame recovers from.
+    if (activity.held.length > ACTIVITY_MAX_HELD) activity.held.shift();
+    return;
+  }
+  // The feed is contiguous, so a jump means frames were lost on the way.
+  if (activity.lastSeq && event.seq > activity.lastSeq + 1) {
+    activity.held = [event];
+    recoverActivity();
+    return;
+  }
+  applyActivityEvent(event);
+  scheduleActivityRender();
+}
+
+function activityChat(jid) {
+  const activity = state.waActivity;
+  let chat = activity.chats.get(jid);
+  if (chat) return chat;
+  chat = newActivityChat(jid);
+  activity.chats.set(jid, chat);
+  if (activity.chats.size > ACTIVITY_MAX_CHATS) {
+    let oldest = null;
+    for (const other of activity.chats.values()) {
+      if (other !== chat && (!oldest || other.lastSeq < oldest.lastSeq))
+        oldest = other;
+    }
+    if (oldest) {
+      activity.chats.delete(oldest.jid);
+      if (activity.selected === oldest.jid) activity.selected = null;
+    }
+  }
+  return chat;
+}
+
+function applyActivityEvent(event) {
+  const activity = state.waActivity;
+  activity.lastSeq = Math.max(activity.lastSeq, event.seq);
+  if (event.seq > activity.countedThrough) {
+    activity.countedThrough = event.seq;
+    if (event.type === "message") activity.messages += 1;
+    if (event.outcome)
+      activity.outcomes[event.outcome] =
+        (activity.outcomes[event.outcome] || 0) + 1;
+  }
+  if (event.type === "system") {
+    if (event.event === "cleared") {
+      const { lastSeq, countedThrough } = activity;
+      resetActivity();
+      activity.lastSeq = lastSeq;
+      activity.countedThrough = countedThrough;
+    }
+    addActivityEvent(activity.system, event);
+  } else if (typeof event.chat === "string") {
+    const chat = activityChat(event.chat);
+    if (event.seq >= chat.lastSeq) noteActivityChat(chat, event);
+    if (chat === activityCurrent()) addActivityEvent(chat, event);
+  }
+}
+
+function noteActivityChat(chat, event) {
+  chat.lastAt = event.at;
+  chat.lastSeq = event.seq;
+  chat.listDirty = true;
+  if (event.type === "message") {
+    chat.kind = event.chat_kind || chat.kind;
+    if (event.chat_name) chat.name = event.chat_name;
+    chat.preview = activityClip(
+      event.text || event.media?.caption || `[${event.kind || "message"}]`,
+    );
+  } else if (event.type === "outbound") {
+    const entry = event.entry || "";
+    if (event.outcome === "retrying")
+      chat.blocked = { entry, attempts: event.attempt || 1, detail: event.detail };
+    else if (event.outcome === "waiting")
+      chat.blocked = {
+        entry,
+        attempts: chat.blocked?.entry === entry ? chat.blocked.attempts : 0,
+        detail: event.detail,
+      };
+    else if (["forwarded", "skipped", "unblocked"].includes(event.outcome))
+      chat.blocked = null;
+  }
+}
+
+function activityWeight(event) {
+  const media = event.media || {};
+  let chars = 0;
+  for (const value of [
+    event.text,
+    event.detail,
+    event.id,
+    event.sender,
+    event.sender_alt,
+    event.push_name,
+    event.chat_name,
+    event.entry,
+    event.in_reply_to,
+    media.caption,
+    media.file_name,
+    media.mime,
+  ])
+    chars += value?.length || 0;
+  return 256 + chars * 2;
+}
+
+function insertActivityRow(chat, row) {
+  let at = chat.rows.length;
+  while (at > 0 && chat.rows[at - 1].key > row.key) at -= 1;
+  chat.rows.splice(at, 0, row);
+  chat.bySeq.set(row.key, row);
+  return row;
+}
+
+// Rows are keyed by the seq of their message event: a sender chooses the
+// message id, so two messages can share one.
+function addActivityEvent(chat, event) {
+  if (chat.seen.has(event.seq)) return;
+  let row;
+  if (event.type === "system") {
+    row = insertActivityRow(chat, { key: event.seq, kind: "system", event });
+  } else if (event.type === "message") {
+    row =
+      chat.bySeq.get(event.seq) ||
+      insertActivityRow(chat, {
+        key: event.seq,
+        kind: "message",
+        message: null,
+        outcomes: [],
+      });
+    row.message = event;
+  } else if (event.type === "outcome") {
+    const key = event.message_seq ?? event.seq;
+    row =
+      chat.bySeq.get(key) ||
+      insertActivityRow(chat, {
+        key,
+        kind: "message",
+        message: null,
+        outcomes: [],
+      });
+    row.outcomes.push(event);
+    row.outcomes.sort((a, b) => a.seq - b.seq);
+  } else if (event.type === "outbound") {
+    const last = chat.rows.at(-1);
+    const stuck = (outcome) => outcome === "retrying" || outcome === "waiting";
+    if (
+      stuck(event.outcome) &&
+      last?.kind === "outbound" &&
+      stuck(last.event.outcome) &&
+      last.event.entry === event.entry
+    ) {
+      if (event.seq < last.event.seq) return;
+      // One row for one stuck entry, however long the outage lasts.
+      for (const seq of last.seqs) chat.seen.delete(seq);
+      chat.bytes -= last.bytes;
+      last.seqs = [];
+      last.bytes = 0;
+      last.event = event;
+      row = last;
+    } else {
+      row = insertActivityRow(chat, {
+        key: event.seq,
+        kind: "outbound",
+        event,
+      });
+    }
+  } else {
+    return;
+  }
+  const weight = activityWeight(event);
+  chat.seen.add(event.seq);
+  chat.bytes += weight;
+  row.bytes = (row.bytes || 0) + weight;
+  (row.seqs ||= []).push(event.seq);
+  row.dirty = true;
+  while (
+    chat.rows.length > 1 &&
+    (chat.rows.length > ACTIVITY_MAX_ROWS || chat.bytes > ACTIVITY_MAX_BYTES)
+  ) {
+    const old = chat.rows.shift();
+    chat.bySeq.delete(old.key);
+    chat.bytes -= old.bytes || 0;
+    for (const seq of old.seqs || []) chat.seen.delete(seq);
+  }
+}
+
+function dropActivityRows(chat) {
+  chat.rows = [];
+  chat.bySeq = new Map();
+  chat.seen = new Set();
+  chat.bytes = 0;
+}
+
+// Older events land above what is on screen, so the distance from the bottom
+// is what stays put, unless this is the first look at the chat.
+async function loadActivityChat(chat) {
+  const activity = state.waActivity;
+  if (chat === activity.system) return;
+  let result;
+  try {
+    result = await request("whatsapp_watch_backfill", { chat: chat.jid });
+  } catch {
+    return;
+  }
+  if (chat !== activityCurrent()) return;
+  const { feed } = activity.nodes;
+  const first = !chat.rows.length;
+  const fromBottom = feed.scrollHeight - feed.scrollTop;
+  for (const event of result.events) addActivityEvent(chat, event);
+  renderActivity();
+  feed.scrollTop = first
+    ? (chat.scroll ?? feed.scrollHeight)
+    : feed.scrollHeight - fromBottom;
+}
+
+function scheduleActivityRender() {
+  const activity = state.waActivity;
+  if (activity.frame !== null) return;
+  activity.frame = requestAnimationFrame(() => {
+    activity.frame = null;
+    renderActivity();
+  });
+}
+
+// One set of nodes for the panel's lifetime: rebuilding would lose the scroll
+// position of whatever is being read.
+function buildActivity() {
+  const activity = state.waActivity;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "wa-activity-toggle";
+  toggle.setAttribute("aria-expanded", "false");
+  const title = document.createElement("span");
+  title.textContent = "Activity";
+  const action = document.createElement("small");
+  toggle.append(title, action);
+  const body = document.createElement("div");
+  body.className = "wa-activity-body";
+  body.hidden = true;
+  const summary = document.createElement("div");
+  summary.className = "wa-activity-state";
+  summary.setAttribute("role", "status");
+  const note = document.createElement("p");
+  note.className = "wa-activity-note";
+  note.hidden = true;
+  const list = document.createElement("div");
+  list.className = "wa-activity-list";
+  const head = document.createElement("div");
+  head.className = "wa-feed-head";
+  head.hidden = true;
+  const back = document.createElement("button");
+  back.type = "button";
+  back.textContent = "Chats";
+  back.addEventListener("click", () => selectActivityChat(null));
+  const heading = document.createElement("div");
+  const name = document.createElement("strong");
+  const jid = document.createElement("small");
+  heading.append(name, jid);
+  head.append(back, heading);
+  const wrap = document.createElement("div");
+  wrap.className = "wa-feed-wrap";
+  wrap.hidden = true;
+  const feed = document.createElement("div");
+  feed.className = "wa-feed";
+  feed.tabIndex = 0;
+  feed.setAttribute("aria-label", "Chat activity");
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "wa-feed-new";
+  more.hidden = true;
+  more.addEventListener("click", () => {
+    feed.scrollTop = feed.scrollHeight;
+    activity.unseen = 0;
+    more.hidden = true;
+  });
+  feed.addEventListener("scroll", () => {
+    if (activityAtBottom(feed)) {
+      activity.unseen = 0;
+      more.hidden = true;
+    }
+  });
+  wrap.append(feed, more);
+  body.append(summary, note, list, head, wrap);
+  toggle.addEventListener("click", () => {
+    activity.open = !activity.open;
+    syncWhatsappActivity();
+    renderActivity();
+  });
+  ui["whatsapp-activity"].replaceChildren(toggle, body);
+  activity.nodes = {
+    toggle,
+    action,
+    body,
+    summary,
+    note,
+    list,
+    head,
+    name,
+    jid,
+    wrap,
+    feed,
+    more,
+    summaryKey: "",
+    systemRow: activityListRow(activity.system),
+  };
+  activity.nodes.systemRow.button.addEventListener("click", () =>
+    selectActivityChat("system"),
+  );
+  renderActivity();
+}
+
+function activityAtBottom(feed) {
+  return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 32;
+}
+
+function selectActivityChat(jid) {
+  const activity = state.waActivity;
+  const { feed, more } = activity.nodes;
+  const current = activityCurrent();
+  if (current) {
+    current.scroll = activityAtBottom(feed) ? null : feed.scrollTop;
+    if (current !== activity.system) dropActivityRows(current);
+  }
+  activity.selected = jid;
+  activity.unseen = 0;
+  more.hidden = true;
+  feed.replaceChildren();
+  renderActivity();
+  const next = activityCurrent();
+  if (!next) return;
+  if (next === activity.system) feed.scrollTop = next.scroll ?? feed.scrollHeight;
+  else loadActivityChat(next);
+}
+
+function activityCurrent() {
+  const activity = state.waActivity;
+  if (activity.selected === "system") return activity.system;
+  return activity.selected ? activity.chats.get(activity.selected) : null;
+}
+
+function renderActivity() {
+  const activity = state.waActivity;
+  const nodes = activity.nodes;
+  if (!nodes) return;
+  nodes.toggle.setAttribute("aria-expanded", String(activity.open));
+  nodes.action.textContent = activity.open ? "Hide" : "Show";
+  nodes.body.hidden = !activity.open;
+  if (!activity.open) return;
+  renderActivitySummary();
+  const current = activityCurrent();
+  if (activity.selected && !current) {
+    activity.selected = null;
+    nodes.feed.replaceChildren();
+  }
+  nodes.list.hidden = !!current;
+  nodes.head.hidden = !current;
+  nodes.wrap.hidden = !current;
+  if (current) renderActivityFeed(current);
+  else renderActivityList();
+}
+
+function renderActivitySummary() {
+  const activity = state.waActivity;
+  const { nodes } = activity;
+  const status = state.whatsapp;
+  const stateName = activityText(status?.state || "unknown");
+  const tone =
+    stateName === "connected"
+      ? "good"
+      : stateName === "error" || stateName === "reconnecting"
+        ? "bad"
+        : "";
+  const count = (...names) =>
+    names.reduce((sum, name) => sum + (activity.outcomes[name] || 0), 0);
+  let blocked = 0;
+  for (const chat of activity.chats.values()) if (chat.blocked) blocked += 1;
+  const dropped = status?.inbound_dropped || 0;
+  const labels = [
+    [stateName, tone],
+    [`${activity.messages} seen`],
+    [`${count("logged")} logged`],
+    [`${count("dispatched", "answered", "cancelled")} run`],
+    [`${count("forwarded")} forwarded`],
+    [
+      `${count("sender_denied", "unresolved_lid", "sender_unverified", "identity_changed")} denied`,
+    ],
+    [`${dropped} dropped`, dropped ? "bad" : ""],
+  ];
+  if (blocked) labels.push([`${blocked} blocked`, "bad"]);
+  const notes = [];
+  if (status?.error) notes.push(activityText(status.error));
+  if (activity.gap)
+    notes.push("Some earlier events are gone: the buffer moved past them.");
+  const key = JSON.stringify([labels, notes]);
+  if (key === nodes.summaryKey) return;
+  nodes.summaryKey = key;
+  nodes.summary.replaceChildren(
+    ...labels.map(([label, badgeTone]) => activityBadge(label, badgeTone)),
+  );
+  nodes.note.textContent = notes.join(" ");
+  nodes.note.hidden = !notes.length;
+}
+
+function activityListRow(chat) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "wa-activity-chat";
+  const line = document.createElement("span");
+  line.className = "wa-activity-line";
+  const name = document.createElement("strong");
+  const meta = document.createElement("small");
+  line.append(name, meta);
+  const preview = document.createElement("span");
+  preview.className = "wa-activity-preview";
+  const blocked = document.createElement("span");
+  blocked.className = "wa-activity-preview";
+  button.append(line, preview, blocked);
+  if (chat.jid !== "system")
+    button.addEventListener("click", () => selectActivityChat(chat.jid));
+  return { button, name, meta, preview, blocked };
+}
+
+function fillActivityListRow(chat) {
+  const row = chat.listNode;
+  row.button.dataset.blocked = String(!!chat.blocked);
+  row.name.textContent = activityText(chat.name || chat.jid);
+  row.meta.textContent = `${activityText(chat.kind)} ${activityTime(chat.lastAt)}`;
+  row.preview.textContent = activityText(chat.preview).replace(/\s+/g, " ");
+  row.blocked.hidden = !chat.blocked;
+  if (chat.blocked)
+    row.blocked.replaceChildren(
+      activityBadge(
+        chat.blocked.attempts
+          ? `blocked: ${chat.blocked.attempts} tries`
+          : "blocked: waiting for connection",
+        "bad",
+      ),
+    );
+  chat.listDirty = false;
+}
+
+// Rows are updated in place and only when they changed: replacing one between
+// press and release would swallow the tap on a busy feed.
+function renderActivityList() {
+  const activity = state.waActivity;
+  const { list, systemRow } = activity.nodes;
+  const focused = list.contains(document.activeElement)
+    ? document.activeElement
+    : null;
+  const systemCount = activity.system.rows.length;
+  const systemLabel = `${systemCount} event${systemCount === 1 ? "" : "s"}`;
+  if (systemRow.meta.textContent !== systemLabel) {
+    systemRow.name.textContent = "Connection";
+    systemRow.meta.textContent = systemLabel;
+    systemRow.preview.hidden = true;
+    systemRow.blocked.hidden = true;
+  }
+  const chats = [...activity.chats.values()].sort(
+    (a, b) => b.lastSeq - a.lastSeq,
+  );
+  const wanted = [systemRow.button];
+  for (const chat of chats) {
+    chat.listNode ||= activityListRow(chat);
+    if (chat.listDirty) fillActivityListRow(chat);
+    wanted.push(chat.listNode.button);
+  }
+  if (!chats.length) {
+    activity.nodes.empty ||= Object.assign(document.createElement("p"), {
+      className: "muted",
+      textContent: "Messages the linked device sees will appear here.",
+    });
+    wanted.push(activity.nodes.empty);
+  }
+  const keep = new Set(wanted);
+  for (const node of [...list.children]) if (!keep.has(node)) node.remove();
+  let cursor = list.firstChild;
+  for (const node of wanted) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else list.insertBefore(node, cursor);
+  }
+  if (focused && document.activeElement !== focused)
+    focused.focus({ preventScroll: true });
+}
+
+function renderActivityFeed(chat) {
+  const activity = state.waActivity;
+  const { feed, more, name, jid } = activity.nodes;
+  const system = chat === activity.system;
+  name.textContent = system
+    ? "Connection"
+    : activityText(chat.name || chat.jid);
+  jid.textContent = system
+    ? "Connection and lifecycle events"
+    : chat.blocked
+      ? `Blocked on entry ${activityText(chat.blocked.entry)}: ${activityText(chat.blocked.detail || "retrying")}`
+      : activityText(chat.jid);
+  const follow = !feed.children.length || activityAtBottom(feed);
+  const keep = new Set(chat.rows);
+  let removed = 0;
+  for (const node of [...feed.children]) {
+    if (!keep.has(node._row)) {
+      removed += node.offsetHeight;
+      node.remove();
+    }
+  }
+  if (removed && !follow) feed.scrollTop -= removed;
+  let added = 0;
+  let cursor = feed.firstElementChild;
+  for (const row of chat.rows) {
+    if (!row.node) {
+      row.node = document.createElement("article");
+      row.node._row = row;
+      row.dirty = true;
+    }
+    if (row.dirty) {
+      fillActivityRow(row);
+      row.dirty = false;
+    }
+    if (row.node === cursor) {
+      cursor = cursor.nextElementSibling;
+    } else {
+      if (row.node.parentNode !== feed) added += 1;
+      feed.insertBefore(row.node, cursor);
+    }
+  }
+  if (follow) {
+    feed.scrollTop = feed.scrollHeight;
+    activity.unseen = 0;
+  } else if (added) {
+    activity.unseen += added;
+  }
+  more.hidden = follow || !activity.unseen;
+  more.textContent = `${activity.unseen} new`;
+}
+
+function activityMeta(...labels) {
+  const meta = document.createElement("div");
+  meta.className = "wa-feed-meta";
+  labels.forEach((label, index) => {
+    if (!label) return;
+    const part = document.createElement(index === 0 ? "strong" : "span");
+    part.textContent = label;
+    meta.append(part);
+  });
+  return meta;
+}
+
+// The sender's clock is only worth showing when it disagrees with arrival.
+function activitySentNote(message) {
+  const skew = Math.abs((message.sent_at || 0) - (message.at || 0));
+  return message.sent_at && skew > 60
+    ? `sent ${new Date(message.sent_at * 1000).toLocaleString()}`
+    : "";
+}
+
+function fillActivityRow(row) {
+  const node = row.node;
+  node.className = "wa-feed-row";
+  node.dataset.kind = row.kind;
+  const parts = [];
+  if (row.kind === "system") {
+    parts.push(
+      activityMeta(activityText(row.event.event), activityTime(row.event.at)),
+    );
+    if (row.event.detail) parts.push(activityDetail(row.event.detail));
+  } else if (row.kind === "outbound") {
+    const event = row.event;
+    parts.push(
+      activityMeta(
+        "Bridge",
+        activityTime(event.at),
+        event.entry && `entry ${activityText(event.entry)}`,
+        event.in_reply_to_seq && `re #${event.in_reply_to_seq}`,
+        event.in_reply_to && activityText(event.in_reply_to),
+        event.attempt && `try ${event.attempt}`,
+      ),
+    );
+    const badges = document.createElement("div");
+    badges.className = "wa-feed-badges";
+    badges.append(activityOutcomeBadge(event.outcome, event.detail));
+    parts.push(badges);
+    if (event.detail) parts.push(activityDetail(event.detail));
+  } else {
+    const message = row.message;
+    node.dataset.mine = String(!!message?.from_me);
+    if (message) {
+      const named = !message.from_me && message.push_name;
+      parts.push(
+        activityMeta(
+          message.from_me
+            ? "You"
+            : activityText(message.push_name || message.sender),
+          named && activityText(message.sender),
+          message.sender_alt && activityText(message.sender_alt),
+          activityTime(message.at),
+          activitySentNote(message),
+          activityText(message.kind),
+        ),
+      );
+    } else {
+      parts.push(activityMeta("Message no longer held"));
+    }
+    if (message?.text) {
+      const text = document.createElement("p");
+      text.className = "wa-feed-text";
+      text.textContent = activityText(message.text);
+      parts.push(text);
+    }
+    if (message?.media) parts.push(activityMedia(message.media));
+    const badges = document.createElement("div");
+    badges.className = "wa-feed-badges";
+    if (message?.truncated) badges.append(activityBadge("truncated"));
+    for (const outcome of row.outcomes)
+      badges.append(activityOutcomeBadge(outcome.outcome, outcome.detail));
+    parts.push(badges);
+    for (const outcome of row.outcomes) {
+      if (!outcome.detail) continue;
+      const detail = activityDetail(outcome.detail);
+      if (outcome.outcome === "identity_changed") detail.dataset.tone = "bad";
+      parts.push(detail);
+    }
+    const deniedLid =
+      message &&
+      row.outcomes.some((outcome) =>
+        ["unresolved_lid", "identity_changed"].includes(outcome.outcome),
+      ) &&
+      activityDeniedLid(message);
+    if (deniedLid)
+      parts.push(
+        whatsappTrustNode(
+          `row:${row.key}`,
+          deniedLid,
+          message.push_name,
+          () => {
+            row.dirty = true;
+            scheduleActivityRender();
+          },
+        ),
+      );
+  }
+  node.replaceChildren(...parts);
+}
+
+// The LID a denied message came from, without its device.
+function activityDeniedLid(message) {
+  for (const jid of [message.sender, message.sender_alt]) {
+    const match = /^([0-9]+)(?::[0-9]+)?@lid$/.exec(jid || "");
+    if (match) return `${match[1]}@lid`;
+  }
+  return null;
+}
+
+function activityDetail(detail) {
+  const node = document.createElement("div");
+  node.className = "wa-feed-detail";
+  node.textContent = activityText(detail);
+  return node;
+}
+
+function activityMedia(media) {
+  const node = document.createElement("div");
+  node.className = "wa-feed-media";
+  const facts = [media.kind, media.mime, media.file_name]
+    .filter(Boolean)
+    .map(activityText);
+  if (typeof media.bytes === "number") facts.push(`${media.bytes} bytes`);
+  node.textContent = `[${facts.join(", ")}]`;
+  if (media.caption) node.textContent += ` ${activityText(media.caption)}`;
+  return node;
 }
 
 function renderEntries() {
@@ -1129,6 +2401,7 @@ async function flushView() {
     );
 }
 
+document.addEventListener("visibilitychange", syncWhatsappActivity);
 ui.agent.addEventListener("change", renderModels);
 ui["retry-models"].addEventListener("click", () => {
   state.catalogs.delete(`${state.context?.window_id}:${ui.agent.value}`);

@@ -11,6 +11,10 @@
 //! | [`client`] | whatsapp-rust wiring, `WaSink` implementation, event to internal type conversion |
 //! | [`pairing`] | Pairing state machine, QR SVG rendering, reconnect after ref exhaustion |
 //! | [`store`] | Chat directories, jid index, `meta.json`, JSONL append, rotation |
+//! | [`discovery`] | Bounded in-memory registry of chats the account has seen |
+//! | [`inbound`] | Non-blocking, bounded hand-off from the client to the router |
+//! | [`activity`] | Bounded in-memory event record behind the Activity view and `whatsapp watch` |
+//! | `watch` | Read-only Unix socket serving that record, and its client (Unix only) |
 //! | [`media`] | Type and size gating, destination paths, streaming download |
 //! | [`settings`] | `settings.json` schema, atomic load/save, live reload |
 //! | [`command`] | `/agent` grammar, allowlist decisions, auto-reply debounce |
@@ -18,14 +22,19 @@
 //! | [`route_out`] | Per-conversation forwarder, entry diffing, question rendering |
 //! | [`whatsapp_text`] | Markdown to WhatsApp formatting, chunking |
 
+pub mod activity;
 pub mod client;
 pub mod command;
+pub mod discovery;
+pub mod inbound;
 pub mod media;
 pub mod pairing;
 pub mod route_in;
 pub mod route_out;
 pub mod settings;
 pub mod store;
+#[cfg(unix)]
+pub mod watch;
 pub mod whatsapp_text;
 
 use std::fs;
@@ -84,6 +93,9 @@ pub struct ConversationView {
     pub queue_depth: usize,
     /// How many questions are pending an answer.
     pub pending_questions: usize,
+    /// True when `entries` stops short of a text the provider is still
+    /// streaming, so an id missing from it may simply not be visible yet.
+    pub streaming: bool,
     pub entries: Vec<EntryView>,
 }
 
@@ -92,7 +104,7 @@ pub struct ConversationView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryView {
     pub id: String,
-    /// One of `message`, `progress`, `question`.
+    /// One of `message`, `reply`, `progress`, `question`.
     pub kind: String,
     pub body: String,
     /// One of `user`, `assistant`, ...
@@ -160,6 +172,8 @@ pub struct BridgeConfig {
     pub media_max_bytes: u64,
     pub media: Vec<String>,
     pub reply_progress: bool,
+    /// Refuse a command older than this many seconds.
+    pub command_max_age_secs: u64,
 }
 
 /// Process-wide lifecycle state, surfaced to the UI through the control
@@ -187,7 +201,10 @@ pub struct Bridge {
     state: State,
     #[expect(dead_code, reason = "step 2+ hands it to the store")]
     config: BridgeConfig,
-    #[expect(dead_code, reason = "step 2+ uses it for session.db")]
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the watch socket reads it")
+    )]
     root: Option<PathBuf>,
     // Held for the lifetime of the Bridge; dropping it releases the lock.
     lock: Option<fs::File>,
@@ -241,6 +258,19 @@ impl Bridge {
     pub fn state(&self) -> &State {
         &self.state
     }
+
+    /// Bind the `whatsapp watch` socket. Refused unless this instance holds
+    /// the bridge lock, which is also what makes replacing a socket left by a
+    /// dead process safe.
+    #[cfg(unix)]
+    pub fn bind_watch(&self) -> Result<watch::WatchListener> {
+        match (&self.state, &self.root, &self.lock) {
+            (State::Disabled | State::Locked, ..) | (_, None, _) | (_, _, None) => {
+                bail!("The WhatsApp bridge lock is not held.")
+            }
+            (_, Some(root), Some(_)) => watch::bind(root),
+        }
+    }
 }
 
 impl Drop for Bridge {
@@ -277,6 +307,7 @@ mod tests {
             media_max_bytes: 16 * 1024 * 1024,
             media: vec!["image".to_string()],
             reply_progress: true,
+            command_max_age_secs: 300,
         }
     }
 
@@ -318,6 +349,21 @@ mod tests {
         drop(first);
         let third = Bridge::new(true, config(), &root).unwrap();
         assert_eq!(third.state(), &State::Unpaired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_lock_holder_can_bind_the_watch_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("whatsapp");
+        let holder = Bridge::new(true, config(), &root).unwrap();
+        let second = Bridge::new(true, config(), &root).unwrap();
+        assert!(second.bind_watch().is_err());
+        assert!(!root.join(watch::SOCKET_NAME).exists());
+        let disabled = Bridge::new(false, config(), &root).unwrap();
+        assert!(disabled.bind_watch().is_err());
+        holder.bind_watch().expect("the holder binds");
+        assert!(root.join(watch::SOCKET_NAME).exists());
     }
 
     #[cfg(unix)]

@@ -15,7 +15,7 @@ Keep changes narrow, use conventional commit messages, stage explicit pathspecs,
 ./scripts/gate.sh
 ```
 
-That runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, plus the adapter protocol and keyboard relay tests on Unix. Use Node 22 or later for the structured adapters. Run the checks after the last implementation edit.
+That runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, plus the adapter protocol, keyboard relay, and WhatsApp panel tests on Unix. Use Node 22 or later for the structured adapters. Run the checks after the last implementation edit.
 
 A change to Chan's keyboard relay in `assets/app.js` also runs its focused test, which executes the relay block as shipped against keydowns from published keyboard layouts:
 
@@ -30,12 +30,15 @@ The bridge is exercisable without a WhatsApp account. Everything except the live
 - `WaSink`, the send/download trait, has a recording stub in the routing and forwarder tests that captures what would have been sent and downloaded instead of touching the network.
 - The `Host` trait has an in-memory fake: a mutable conversation view plus its notification broadcast, driving binding resolution, envelope delivery, question round trips, and lagged-broadcast recovery by full diff.
 - `whatsapp-rust` events are synthetic, built with the crate's `bon` builders and converted at the edge, so pairing and conversion logic tests never connect.
+- The activity record takes injected events, so `crates/whatsapp-bridge/tests/watch.rs` runs the real socket server and the real client over a Unix socket, including a client that stops reading and a stale socket file.
 
 Run the bridge suite with:
 
 ```sh
 cargo test -p whatsapp-bridge
 ```
+
+To check the Activity view by eye, serve `assets/` through a browser automation tool with a fake `/control` WebSocket that answers `whatsapp_watch` and `whatsapp_watch_backfill`, and include hostile text in the fixtures. Check it at phone width in light and dark.
 
 For a manual pairing test, install the extension into a throwaway Chan home as in the integration checks below, add `[whatsapp] enabled = true` to its `mobile-chat.toml` (the keys are documented in `README.md`), restart Chan, and drive `whatsapp_pair` over the control socket. The status payload carries the QR as inline SVG and a `wa.me` deep link. Pair a secondary number; the terms-of-service risk of an unofficial client is documented in `README.md`.
 

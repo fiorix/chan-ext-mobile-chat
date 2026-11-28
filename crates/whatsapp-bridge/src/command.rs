@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use whatsapp_rust::{Jid, Server};
+
 use crate::settings::Settings;
 
 /// One parsed `/agent` invocation. Argument-bearing input parses as
@@ -34,6 +36,17 @@ pub const REPLY_UNBOUND: &str = "This chat is not bound to a Mobile Chat convers
 
 /// Auto-reply when the bound conversation has no running agent (debounced).
 pub const REPLY_NO_AGENT: &str = "No agent is running for this conversation.";
+
+/// Auto-reply for a command older than `command_max_age_secs` (debounced).
+pub const REPLY_STALE: &str =
+    "That command is too old to run, so it was ignored. Send it again if you still want it.";
+
+/// Auto-reply for a command stamped ahead of this host's clock (debounced).
+pub const REPLY_FUTURE: &str = "That command's timestamp is ahead of this computer's clock, so it was ignored. Check the clock and send it again.";
+
+/// How far ahead of this host's clock a command may be stamped. Absorbs clock
+/// skew; anything further ahead has no trustworthy age and is refused.
+pub const COMMAND_FUTURE_SKEW_SECS: i64 = 60;
 
 const PREFIX: &str = "/agent";
 
@@ -80,36 +93,136 @@ pub fn answer_option(text: &str) -> Option<usize> {
     (n > 0).then_some(n)
 }
 
+/// The auto-reply refusing a command stamped `sent_unix` at `now_unix`, or
+/// `None` when it is fresh enough to run.
+pub fn command_refusal(sent_unix: i64, now_unix: i64, max_age_secs: u64) -> Option<&'static str> {
+    let age = now_unix.saturating_sub(sent_unix);
+    if age < -COMMAND_FUTURE_SKEW_SECS {
+        Some(REPLY_FUTURE)
+    } else if age > i64::try_from(max_age_secs).unwrap_or(i64::MAX) {
+        Some(REPLY_STALE)
+    } else {
+        None
+    }
+}
+
+/// The person a jid names, with the device stripped. Only the phone-number
+/// and LID servers name a person: bot, hosted, broadcast, group, newsletter
+/// and every other server resolve to nobody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Identity {
+    /// Digits of an `@s.whatsapp.net` user, E.164 without `+`.
+    Phone(String),
+    /// User part of an `@lid` jid.
+    Lid(String),
+}
+
+/// Reduce a jid string to its [`Identity`]. Access decisions hang off this, so
+/// it is strict: `Jid` parsing forgives a malformed device by dropping it, and
+/// only a jid that renders back byte for byte is the jid it claims to be.
+pub(crate) fn identity(jid: &str) -> Option<Identity> {
+    let (bare, plus) = match jid.strip_prefix('+') {
+        Some(bare) => (bare, true),
+        None => (jid, false),
+    };
+    let parsed: Jid = bare.parse().ok()?;
+    if parsed.user.is_empty() || parsed.to_string() != bare {
+        return None;
+    }
+    match parsed.server {
+        Server::Pn if parsed.user.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some(Identity::Phone(parsed.user.to_string()))
+        }
+        Server::Lid if !plus && !parsed.user.contains(':') => {
+            Some(Identity::Lid(parsed.user.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// Default-deny allowlist decision for a sender jid. Phone-addressed senders
 /// key on the jid's user part in E.164 without `+`; a LID-addressed sender
 /// resolves through the recorded `lids` counterparts to the same person.
 pub fn sender_allowed(settings: &Settings, sender: &str) -> bool {
-    let Some(phone) = resolve_phone(settings, sender) else {
-        return false;
+    resolve_phone(settings, sender).is_some_and(|phone| settings.allow.contains(&phone))
+}
+
+/// The allowlist phone number a sender jid resolves to, on any of the
+/// person's linked devices. A jid on a server that does not name a person, a
+/// LID with no recorded counterpart, or a LID recorded under two numbers
+/// resolves to nothing.
+pub fn resolve_phone(settings: &Settings, sender: &str) -> Option<String> {
+    match identity(sender)? {
+        Identity::Phone(phone) => Some(phone),
+        Identity::Lid(_) => {
+            let mut owners = settings.lids.iter().filter(|(phone, lid)| {
+                !phone.is_empty()
+                    && phone.bytes().all(|byte| byte.is_ascii_digit())
+                    && jid_eq(lid, sender)
+            });
+            let (phone, _) = owners.next()?;
+            owners.next().is_none().then(|| phone.clone())
+        }
+    }
+}
+
+/// The numbers a bare LID is pinned to. More than one means the table is
+/// inconsistent, and the LID resolves to nobody.
+pub(crate) fn lid_owners(settings: &Settings, lid: &str) -> Vec<String> {
+    let jid = format!("{lid}@lid");
+    settings
+        .lids
+        .iter()
+        .filter(|(phone, known)| {
+            !phone.is_empty()
+                && phone.bytes().all(|byte| byte.is_ascii_digit())
+                && jid_eq(known, &jid)
+        })
+        .map(|(phone, _)| phone.clone())
+        .collect()
+}
+
+/// The bare LID a number is pinned to. An entry that does not read as a LID
+/// comes back as written, so it matches no sender and still counts as a pin.
+pub(crate) fn pinned_lid(settings: &Settings, phone: &str) -> Option<String> {
+    let stored = settings.lids.get(phone)?;
+    Some(match identity(stored) {
+        Some(Identity::Lid(lid)) => lid,
+        _ => stored.clone(),
+    })
+}
+
+/// The longest LID user accepted from an operator. Real ones are about 15
+/// digits. The library's parser sets no limit of its own, and this stays well
+/// inside its 127-byte packed string and the chat registry's jid bound.
+const MAX_LID_DIGITS: usize = 32;
+
+/// The canonical `(number, lid jid)` an operator named when trusting a sender,
+/// through the same strict parser as the allowlist. The number is E.164 with an
+/// optional `+`, and the LID a full `@lid` jid.
+pub fn trust_target(lid: &str, number: &str) -> Result<(String, String), &'static str> {
+    let digits = number.strip_prefix('+').unwrap_or(number);
+    let plausible = (7..=15).contains(&digits.len())
+        && !digits.starts_with('0')
+        && digits.bytes().all(|byte| byte.is_ascii_digit());
+    let phone = match identity(&format!("{digits}@s.whatsapp.net")) {
+        Some(Identity::Phone(phone)) if plausible => phone,
+        _ => return Err("Enter the full international phone number, digits only."),
     };
-    settings.allow.contains(&phone.to_string())
-}
-
-/// The allowlist phone number a sender jid resolves to, if any.
-pub fn resolve_phone<'a>(settings: &'a Settings, sender: &'a str) -> Option<&'a str> {
-    if sender.ends_with("@lid") {
-        settings
-            .lids
-            .iter()
-            .find(|(_, lid)| jid_eq(lid, sender))
-            .map(|(phone, _)| phone.as_str())
-    } else {
-        let user = sender.split('@').next().unwrap_or(sender);
-        Some(user.trim_start_matches('+'))
+    match identity(lid) {
+        Some(Identity::Lid(user))
+            if user.len() <= MAX_LID_DIGITS && user.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok((phone, format!("{user}@lid")))
+        }
+        _ => Err("That is not a WhatsApp LID."),
     }
 }
 
-/// Compare jids on their user part, ignoring case and the domain.
+/// Whether two jids name the same person, on any device. Jids that do not
+/// name a person never compare equal, not even to themselves.
 fn jid_eq(a: &str, b: &str) -> bool {
-    fn user(jid: &str) -> &str {
-        jid.split('@').next().unwrap_or(jid)
-    }
-    user(a).eq_ignore_ascii_case(user(b))
+    matches!((identity(a), identity(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// One auto-reply per chat per [`AUTO_REPLY_DEBOUNCE_SECS`], so a reply loop
@@ -242,6 +355,165 @@ mod tests {
             "the counterpart resolves to the same person"
         );
         assert!(!sender_allowed(&settings, "99999999999999@lid"));
+    }
+
+    #[test]
+    fn allowlist_matches_every_linked_device_of_a_person() {
+        let mut settings = settings_with_allow("447700900123");
+        assert!(sender_allowed(&settings, "447700900123:12@s.whatsapp.net"));
+        assert_eq!(
+            resolve_phone(&settings, "447700900123:12@s.whatsapp.net").as_deref(),
+            Some("447700900123")
+        );
+        settings
+            .lids
+            .insert("447700900123".to_string(), "12345678901234@lid".to_string());
+        assert!(sender_allowed(&settings, "12345678901234:7@lid"));
+        // A counterpart recorded with a device still names the same person.
+        settings.lids.insert(
+            "447700900123".to_string(),
+            "12345678901234:3@lid".to_string(),
+        );
+        assert!(sender_allowed(&settings, "12345678901234@lid"));
+        assert!(sender_allowed(&settings, "12345678901234:7@lid"));
+        assert!(!sender_allowed(&settings, "12345678901235:7@lid"));
+    }
+
+    #[test]
+    fn only_a_phone_number_server_resolves_to_a_phone() {
+        let mut settings = settings_with_allow("447700900123");
+        settings
+            .lids
+            .insert("447700900123".to_string(), "12345678901234@lid".to_string());
+        for jid in [
+            "447700900123@bot",
+            "447700900123@hosted",
+            "447700900123:1@hosted",
+            "447700900123@hosted.lid",
+            "12345678901234@hosted.lid",
+            "447700900123@broadcast",
+            "status@broadcast",
+            "447700900123@g.us",
+            "447700900123@c.us",
+            "447700900123@newsletter",
+            "447700900123@msgr",
+            "447700900123@interop",
+            "447700900123@call",
+            "447700900123@evil.example",
+            "447700900123",
+            "s.whatsapp.net",
+            "@s.whatsapp.net",
+        ] {
+            assert_eq!(resolve_phone(&settings, jid), None, "{jid}");
+            assert!(!sender_allowed(&settings, jid), "{jid}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_device_or_user_is_denied() {
+        let settings = settings_with_allow("447700900123");
+        for jid in [
+            "447700900123:evil@s.whatsapp.net",
+            "447700900123:@s.whatsapp.net",
+            "447700900123:0@s.whatsapp.net",
+            "447700900123:1:2@s.whatsapp.net",
+            "447700900123.5@s.whatsapp.net",
+            "447700900123x@s.whatsapp.net",
+            "++447700900123@s.whatsapp.net",
+            "+12345678901234@lid",
+        ] {
+            assert!(!sender_allowed(&settings, jid), "{jid}");
+        }
+    }
+
+    #[test]
+    fn a_trust_target_goes_through_the_strict_parser() {
+        let expected = ("447700900123".to_string(), "12345678901234@lid".to_string());
+        for (lid, number) in [
+            ("12345678901234@lid", "447700900123"),
+            ("12345678901234@lid", "+447700900123"),
+            ("12345678901234:7@lid", "447700900123"),
+        ] {
+            assert_eq!(trust_target(lid, number).as_ref(), Ok(&expected), "{lid}");
+        }
+        for number in [
+            "",
+            "+",
+            "123",
+            "0447700900123",
+            "44 7700 900123",
+            "447700900123@s.whatsapp.net",
+            "++447700900123",
+            "4477009001234567",
+            "44770090012x",
+            "\u{0664}47700900123",
+        ] {
+            assert!(
+                trust_target("12345678901234@lid", number).is_err(),
+                "{number}"
+            );
+        }
+        for lid in [
+            "",
+            "12345678901234",
+            "12345678901234@s.whatsapp.net",
+            "12345678901234@hosted.lid",
+            "+12345678901234@lid",
+            "abc@lid",
+            "12345678901234:x@lid",
+            "1234@g.us",
+        ] {
+            assert!(trust_target(lid, "447700900123").is_err(), "{lid}");
+        }
+        let longest = format!("{}@lid", "1".repeat(MAX_LID_DIGITS));
+        assert!(trust_target(&longest, "447700900123").is_ok());
+        let over = format!("{}@lid", "1".repeat(MAX_LID_DIGITS + 1));
+        assert!(trust_target(&over, "447700900123").is_err());
+    }
+
+    #[test]
+    fn a_lid_recorded_under_two_numbers_grants_nothing() {
+        let mut settings = settings_with_allow("447700900123");
+        settings
+            .lids
+            .insert("447700900123".to_string(), "12345678901234@lid".to_string());
+        settings.lids.insert(
+            "5511987654321".to_string(),
+            "12345678901234:2@lid".to_string(),
+        );
+        assert_eq!(resolve_phone(&settings, "12345678901234@lid"), None);
+        assert!(!sender_allowed(&settings, "12345678901234@lid"));
+    }
+
+    #[test]
+    fn a_lid_counterpart_under_a_non_numeric_key_grants_nothing() {
+        let mut settings = settings_with_allow("bot-user");
+        settings
+            .lids
+            .insert("bot-user".to_string(), "12345678901234@lid".to_string());
+        assert!(!sender_allowed(&settings, "12345678901234@lid"));
+    }
+
+    #[test]
+    fn command_age_bounds_cover_old_fresh_and_future_stamps() {
+        let now = 1_757_248_500;
+        assert_eq!(command_refusal(now, now, 300), None);
+        assert_eq!(command_refusal(now - 300, now, 300), None, "inclusive");
+        assert_eq!(command_refusal(now - 301, now, 300), Some(REPLY_STALE));
+        assert_eq!(command_refusal(0, now, 300), Some(REPLY_STALE));
+        assert_eq!(command_refusal(i64::MIN, now, 300), Some(REPLY_STALE));
+        assert_eq!(
+            command_refusal(now + COMMAND_FUTURE_SKEW_SECS, now, 300),
+            None,
+            "small clock skew is tolerated"
+        );
+        assert_eq!(
+            command_refusal(now + COMMAND_FUTURE_SKEW_SECS + 1, now, 300),
+            Some(REPLY_FUTURE)
+        );
+        assert_eq!(command_refusal(i64::MAX, now, 300), Some(REPLY_FUTURE));
+        assert_eq!(command_refusal(now - 1000, now, u64::MAX), None);
+        assert!(!REPLY_FUTURE.contains("old"));
     }
 
     #[test]

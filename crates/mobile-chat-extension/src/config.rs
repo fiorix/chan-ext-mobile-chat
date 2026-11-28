@@ -149,6 +149,14 @@ pub struct Whatsapp {
     /// Forward agent progress updates back to WhatsApp, not just replies.
     #[serde(default = "default_reply_progress")]
     pub reply_progress: bool,
+    /// Refuse an `/agent` command older than this many seconds, so a queue
+    /// delivered on reconnect does not run. Must be at least 1.
+    #[serde(default = "default_command_max_age_secs")]
+    pub command_max_age_secs: u64,
+    /// Recent events the Activity view and `whatsapp watch` keep per chat, in
+    /// memory only. Must be between 1 and 2000.
+    #[serde(default = "default_watch_events_per_chat")]
+    pub watch_events_per_chat: usize,
 }
 
 fn default_agents() -> Vec<String> {
@@ -215,6 +223,27 @@ fn default_reply_progress() -> bool {
 }
 
 #[cfg(feature = "whatsapp")]
+fn default_command_max_age_secs() -> u64 {
+    300
+}
+
+#[cfg(feature = "whatsapp")]
+fn default_watch_events_per_chat() -> usize {
+    whatsapp_bridge::activity::DEFAULT_EVENTS_PER_CHAT
+}
+
+#[cfg(feature = "whatsapp")]
+impl Whatsapp {
+    /// The bridge's data directory. The server and `whatsapp watch` both
+    /// resolve it here, so they cannot disagree about where the socket is.
+    pub fn resolved_root(&self) -> PathBuf {
+        self.root
+            .clone()
+            .unwrap_or_else(|| chan_home().join("mobile-chat/whatsapp"))
+    }
+}
+
+#[cfg(feature = "whatsapp")]
 impl Default for Whatsapp {
     fn default() -> Self {
         Self {
@@ -225,6 +254,8 @@ impl Default for Whatsapp {
             media_max_bytes: default_media_max_bytes(),
             media: default_media(),
             reply_progress: default_reply_progress(),
+            command_max_age_secs: default_command_max_age_secs(),
+            watch_events_per_chat: default_watch_events_per_chat(),
         }
     }
 }
@@ -284,6 +315,23 @@ impl Config {
         config
             .try_roster()
             .with_context(|| format!("in {}", path.display()))?;
+        #[cfg(feature = "whatsapp")]
+        if config.whatsapp.command_max_age_secs == 0 {
+            anyhow::bail!(
+                "in {}: whatsapp.command_max_age_secs must be at least 1",
+                path.display()
+            );
+        }
+        #[cfg(feature = "whatsapp")]
+        if !(1..=whatsapp_bridge::activity::MAX_EVENTS_PER_CHAT)
+            .contains(&config.whatsapp.watch_events_per_chat)
+        {
+            anyhow::bail!(
+                "in {}: whatsapp.watch_events_per_chat must be between 1 and {}",
+                path.display(),
+                whatsapp_bridge::activity::MAX_EVENTS_PER_CHAT
+            );
+        }
         Ok(config)
     }
 
@@ -586,6 +634,36 @@ mod tests {
             ["image", "video", "audio", "document", "sticker"]
         );
         assert!(whatsapp.reply_progress);
+        assert_eq!(whatsapp.command_max_age_secs, 300);
+        assert_eq!(whatsapp.watch_events_per_chat, 200);
+    }
+
+    #[cfg(feature = "whatsapp")]
+    #[test]
+    fn command_max_age_parses_and_zero_is_refused() {
+        let (_dir, path) = write("[whatsapp]\ncommand_max_age_secs = 60\n");
+        assert_eq!(
+            Config::load(&path).unwrap().whatsapp.command_max_age_secs,
+            60
+        );
+        let (_dir, path) = write("[whatsapp]\ncommand_max_age_secs = 0\n");
+        let error = Config::load(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("command_max_age_secs"));
+    }
+
+    #[cfg(feature = "whatsapp")]
+    #[test]
+    fn watch_events_per_chat_is_bounded() {
+        let (_dir, path) = write("[whatsapp]\nwatch_events_per_chat = 50\n");
+        assert_eq!(
+            Config::load(&path).unwrap().whatsapp.watch_events_per_chat,
+            50
+        );
+        for value in [0, 2001] {
+            let (_dir, path) = write(&format!("[whatsapp]\nwatch_events_per_chat = {value}\n"));
+            let error = Config::load(&path).unwrap_err().to_string();
+            assert!(error.contains("watch_events_per_chat"), "{error}");
+        }
     }
 
     #[cfg(feature = "whatsapp")]

@@ -13,9 +13,12 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::sync::Arc;
+
 use tokio::sync::{mpsc, watch};
 
-use crate::client::{self, ConnEvent, EVENT_CHANNEL_CAPACITY, Inbound};
+use crate::client::{self, ConnEvent};
+use crate::inbound::InboundGate;
 
 /// How long to wait before rebuilding the connection after an unexpected
 /// transport end, so a refusing server cannot hot-loop the bridge.
@@ -61,6 +64,9 @@ pub enum Phase {
     Pairing,
     /// Linked and connected.
     Connected,
+    /// A linked session exists but the stream is down; the client is
+    /// reconnecting, and no new pairing is needed.
+    Reconnecting,
     /// The server ended the session; re-pairing is required.
     LoggedOut,
     /// Pairing or connecting failed; `Snapshot.error` says why.
@@ -71,7 +77,7 @@ pub enum Phase {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub phase: Phase,
-    /// Linked account jid, once pairing succeeds.
+    /// Linked account jid, from pairing or a restored session.
     pub jid: Option<String>,
     pub push_name: Option<String>,
     /// The current QR code, while one is outstanding.
@@ -85,12 +91,21 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+/// The linked account as the client's device store knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedAccount {
+    pub jid: String,
+    pub push_name: Option<String>,
+}
+
 /// What applying a [`ConnEvent`] asks the connection owner to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// All six QR refs are used up; rebuild the client against the same
     /// `session.db` and connect the new instance.
     Reconnect,
+    /// The client will not recover on its own; stop until a person acts.
+    Stop,
 }
 
 /// The pairing state machine. Consumes [`ConnEvent`]s, maintains the
@@ -132,8 +147,33 @@ impl Pairing {
         self.apply_at(event, Utc::now())
     }
 
+    /// Record the account of a stored session before its stream is up, so a
+    /// startup with an existing session never reads as unpaired.
+    pub fn restore(&mut self, account: &LinkedAccount) {
+        self.set_identity(account);
+        if self.snapshot.phase == Phase::Idle {
+            self.snapshot.phase = Phase::Reconnecting;
+        }
+        let _ = self.notify.send(self.snapshot.clone());
+    }
+
+    /// Refresh the linked account from the client once it is connected.
+    pub fn set_account(&mut self, account: &LinkedAccount) {
+        self.set_identity(account);
+        let _ = self.notify.send(self.snapshot.clone());
+    }
+
+    fn set_identity(&mut self, account: &LinkedAccount) {
+        self.snapshot.jid = Some(account.jid.clone());
+        // The name arrives by app-state sync, so an empty one keeps what is known.
+        if account.push_name.is_some() {
+            self.snapshot.push_name = account.push_name.clone();
+        }
+    }
+
     /// Advance the state machine. Returns an [`Effect`] when the connection
-    /// owner must act (rebuild the client after ref exhaustion).
+    /// owner must act: rebuild after ref exhaustion, or stop on an event the
+    /// client does not recover from.
     pub fn apply_at(&mut self, event: &ConnEvent, now: DateTime<Utc>) -> Option<Effect> {
         let effect = self.transition(event, now);
         // A send error only means no subscriber is listening; the state has
@@ -183,15 +223,18 @@ impl Pairing {
                 self.snapshot.error = Some(detail.clone());
                 self.snapshot.qr = None;
                 self.snapshot.qr_expires_at = None;
-                None
+                Some(Effect::Stop)
             }
-            ConnEvent::LoggedOut { .. } => {
+            ConnEvent::LoggedOut { reason, .. } => {
                 self.snapshot.phase = Phase::LoggedOut;
                 self.snapshot.jid = None;
                 self.snapshot.push_name = None;
                 self.snapshot.qr = None;
                 self.snapshot.qr_expires_at = None;
-                None
+                self.snapshot.error = Some(format!(
+                    "WhatsApp ended this linked session ({reason}). Regenerate to pair again."
+                ));
+                Some(Effect::Stop)
             }
             ConnEvent::Connected => {
                 // A restored session connects without a fresh PairSuccess; a
@@ -208,36 +251,59 @@ impl Pairing {
             }
             ConnEvent::Disconnected { .. } => {
                 if self.snapshot.phase == Phase::Connected {
-                    self.snapshot.phase = Phase::Idle;
+                    self.snapshot.phase = Phase::Reconnecting;
                 }
                 None
             }
-            ConnEvent::ConnectFailure { reason, message } => {
-                self.snapshot.phase = Phase::Error;
+            ConnEvent::ConnectFailure {
+                reason,
+                message,
+                retryable,
+            } => {
                 self.snapshot.error = Some(match message {
                     Some(message) => format!("{reason}: {message}"),
                     None => reason.clone(),
                 });
-                None
+                if *retryable {
+                    // The client retries a server-side failure by itself.
+                    self.snapshot.phase = if self.snapshot.jid.is_some() {
+                        Phase::Reconnecting
+                    } else {
+                        Phase::Error
+                    };
+                    None
+                } else {
+                    self.snapshot.phase = Phase::Error;
+                    Some(Effect::Stop)
+                }
             }
             ConnEvent::TemporaryBan { detail, expire } => {
                 self.snapshot.phase = Phase::Error;
                 self.snapshot.error =
                     Some(format!("temporary ban: {detail} (expires in {expire:?})"));
-                None
+                Some(Effect::Stop)
             }
             ConnEvent::StreamReplaced => {
-                // Another device took the stream; the client reconnects.
-                if self.snapshot.phase == Phase::Connected {
-                    self.snapshot.phase = Phase::Idle;
-                }
-                None
+                // whatsapp-rust disables auto-reconnect here, so nothing would
+                // bring the stream back while the status claimed otherwise.
+                self.snapshot.phase = Phase::Error;
+                self.snapshot.error = Some(
+                    "Another client took over this WhatsApp session. Regenerate to reconnect."
+                        .to_string(),
+                );
+                Some(Effect::Stop)
             }
             ConnEvent::ClientOutdated => {
                 self.snapshot.phase = Phase::Error;
                 self.snapshot.error = Some(
                     "the WhatsApp client version is outdated; update whatsapp-rust".to_string(),
                 );
+                Some(Effect::Stop)
+            }
+            ConnEvent::PushName { name } => {
+                if !name.is_empty() {
+                    self.snapshot.push_name = Some(name.clone());
+                }
                 None
             }
         }
@@ -252,15 +318,15 @@ impl Pairing {
 pub struct Supervisor {
     root: PathBuf,
     pairing: Pairing,
-    inbound_tx: mpsc::Sender<Inbound>,
+    gate: Arc<InboundGate>,
 }
 
 impl Supervisor {
-    pub fn new(root: PathBuf, inbound_tx: mpsc::Sender<Inbound>) -> Self {
+    pub fn new(root: PathBuf, gate: Arc<InboundGate>) -> Self {
         Supervisor {
             root,
             pairing: Pairing::new(),
-            inbound_tx,
+            gate,
         }
     }
 
@@ -274,14 +340,21 @@ impl Supervisor {
     pub async fn start(mut self) -> Result<()> {
         let session_db = self.root.join("session.db");
         loop {
-            let (conn_tx, mut conn_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-            let connection = client::connect(&session_db, conn_tx, self.inbound_tx.clone()).await?;
+            let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+            let connection = client::connect(&session_db, conn_tx, self.gate.clone()).await?;
 
             let mut reconnect = false;
             while let Some(event) = conn_rx.recv().await {
-                if self.pairing.apply(&event) == Some(Effect::Reconnect) {
-                    reconnect = true;
-                    break;
+                match self.pairing.apply(&event) {
+                    Some(Effect::Reconnect) => {
+                        reconnect = true;
+                        break;
+                    }
+                    Some(Effect::Stop) => {
+                        connection.abort();
+                        return Ok(());
+                    }
+                    None => {}
                 }
             }
             drop(conn_rx);
@@ -465,6 +538,7 @@ mod tests {
             &ConnEvent::ConnectFailure {
                 reason: "ServiceUnavailable".to_string(),
                 message: Some("try later".to_string()),
+                retryable: true,
             },
         );
         assert!(
@@ -512,8 +586,166 @@ mod tests {
                 id: "5511@s.whatsapp.net".to_string(),
             },
         );
-        apply(&mut pairing, &ConnEvent::StreamReplaced);
-        assert_eq!(pairing.snapshot().phase, Phase::Idle);
+        assert_eq!(
+            apply(&mut pairing, &ConnEvent::StreamReplaced),
+            Some(Effect::Stop),
+            "the client does not reconnect after being replaced"
+        );
+        assert_eq!(pairing.snapshot().phase, Phase::Error);
+        assert!(
+            pairing
+                .snapshot()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("took over")
+        );
+    }
+
+    fn account() -> LinkedAccount {
+        LinkedAccount {
+            jid: "5511987654321@s.whatsapp.net".to_string(),
+            push_name: Some("Alex".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_stored_session_reports_reconnecting_with_its_identity_at_startup() {
+        let mut pairing = Pairing::new();
+        let rx = pairing.subscribe();
+        pairing.restore(&account());
+        assert!(rx.has_changed().unwrap(), "the UI hears about the restore");
+        let snapshot = pairing.snapshot();
+        assert_eq!(snapshot.phase, Phase::Reconnecting);
+        assert_eq!(
+            snapshot.jid.as_deref(),
+            Some("5511987654321@s.whatsapp.net")
+        );
+        assert_eq!(snapshot.push_name.as_deref(), Some("Alex"));
+
+        apply(&mut pairing, &ConnEvent::Connected);
+        assert_eq!(pairing.snapshot().phase, Phase::Connected);
+        assert_eq!(pairing.snapshot().push_name.as_deref(), Some("Alex"));
+    }
+
+    #[test]
+    fn restoring_does_not_mask_a_state_a_person_must_see() {
+        let mut pairing = Pairing::new();
+        apply(&mut pairing, &ConnEvent::ClientOutdated);
+        pairing.restore(&account());
+        assert_eq!(pairing.snapshot().phase, Phase::Error);
+    }
+
+    #[test]
+    fn a_disconnect_reconnects_and_keeps_the_identity() {
+        let mut pairing = Pairing::new();
+        pairing.restore(&account());
+        apply(&mut pairing, &ConnEvent::Connected);
+        assert_eq!(
+            apply(
+                &mut pairing,
+                &ConnEvent::Disconnected {
+                    reason: "network".to_string()
+                }
+            ),
+            None
+        );
+        let snapshot = pairing.snapshot();
+        assert_eq!(snapshot.phase, Phase::Reconnecting);
+        assert_eq!(
+            snapshot.jid.as_deref(),
+            Some("5511987654321@s.whatsapp.net")
+        );
+        apply(&mut pairing, &ConnEvent::Connected);
+        assert_eq!(pairing.snapshot().phase, Phase::Connected);
+    }
+
+    #[test]
+    fn an_account_refresh_keeps_a_known_name_when_the_store_has_none() {
+        let mut pairing = Pairing::new();
+        pairing.restore(&account());
+        pairing.set_account(&LinkedAccount {
+            jid: "5511987654321@s.whatsapp.net".to_string(),
+            push_name: None,
+        });
+        assert_eq!(pairing.snapshot().push_name.as_deref(), Some("Alex"));
+        apply(
+            &mut pairing,
+            &ConnEvent::PushName {
+                name: "Alexander".to_string(),
+            },
+        );
+        assert_eq!(pairing.snapshot().push_name.as_deref(), Some("Alexander"));
+    }
+
+    #[test]
+    fn a_server_logout_stops_the_client_and_asks_for_a_new_pairing() {
+        let mut pairing = Pairing::new();
+        pairing.restore(&account());
+        apply(&mut pairing, &ConnEvent::Connected);
+        let effect = apply(
+            &mut pairing,
+            &ConnEvent::LoggedOut {
+                on_connect: false,
+                reason: "LoggedOut".to_string(),
+            },
+        );
+        assert_eq!(effect, Some(Effect::Stop));
+        let snapshot = pairing.snapshot();
+        assert_eq!(snapshot.phase, Phase::LoggedOut);
+        assert!(snapshot.jid.is_none());
+        assert!(snapshot.error.as_deref().unwrap().contains("pair again"));
+    }
+
+    #[test]
+    fn a_retryable_failure_of_a_linked_session_stays_reconnecting() {
+        let mut pairing = Pairing::new();
+        pairing.restore(&account());
+        let effect = apply(
+            &mut pairing,
+            &ConnEvent::ConnectFailure {
+                reason: "ServiceUnavailable".to_string(),
+                message: None,
+                retryable: true,
+            },
+        );
+        assert_eq!(effect, None);
+        assert_eq!(pairing.snapshot().phase, Phase::Reconnecting);
+        assert_eq!(
+            pairing.snapshot().error.as_deref(),
+            Some("ServiceUnavailable")
+        );
+        apply(&mut pairing, &ConnEvent::Connected);
+        assert_eq!(pairing.snapshot().error, None);
+    }
+
+    #[test]
+    fn a_terminal_failure_stops_the_client() {
+        let mut pairing = Pairing::new();
+        pairing.restore(&account());
+        let effect = apply(
+            &mut pairing,
+            &ConnEvent::ConnectFailure {
+                reason: "BadUserAgent".to_string(),
+                message: None,
+                retryable: false,
+            },
+        );
+        assert_eq!(effect, Some(Effect::Stop));
+        assert_eq!(pairing.snapshot().phase, Phase::Error);
+        let mut pairing = Pairing::new();
+        for event in [
+            ConnEvent::ClientOutdated,
+            ConnEvent::TemporaryBan {
+                detail: "banned".to_string(),
+                expire: Duration::from_secs(60),
+            },
+            ConnEvent::PairError {
+                detail: "refused".to_string(),
+            },
+        ] {
+            assert_eq!(apply(&mut pairing, &event), Some(Effect::Stop), "{event:?}");
+        }
     }
 
     #[test]

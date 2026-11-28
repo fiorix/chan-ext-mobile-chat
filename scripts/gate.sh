@@ -10,6 +10,6 @@ cargo test --workspace
 
 case "$(uname -s)" in
     Linux | Darwin)
-        node --test adapters/tests/*.test.mjs scripts/tests/keyboard-relay.test.mjs
+        node --test adapters/tests/*.test.mjs scripts/tests/keyboard-relay.test.mjs scripts/tests/whatsapp-panel.test.mjs
         ;;
 esac

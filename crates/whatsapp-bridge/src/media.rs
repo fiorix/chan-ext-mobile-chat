@@ -212,6 +212,7 @@ mod tests {
             media_max_bytes: max,
             media: media.iter().map(|s| s.to_string()).collect(),
             reply_progress: true,
+            command_max_age_secs: 300,
         }
     }
 

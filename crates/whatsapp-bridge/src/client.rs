@@ -8,17 +8,24 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use whatsapp_rust::download::Downloadable;
+use whatsapp_rust::buffa::Message as _;
+use whatsapp_rust::download::{DownloadWriter, Downloadable};
+use whatsapp_rust::http::UreqHttpClient;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::events::{
-    ConnectFailure, Disconnected, LoggedOut, PairError, PairSuccess, PairingQrCode,
-    PairingQrCodesExhausted, TemporaryBan,
+    ConnectFailure, Disconnected, EventHandler, LoggedOut, PairError, PairSuccess, PairingQrCode,
+    PairingQrCodesExhausted, SelfPushNameUpdated, TemporaryBan,
 };
+use whatsapp_rust::{ErrorChainExt, SendError};
+
+use crate::inbound::InboundGate;
+use crate::pairing::LinkedAccount;
 
 /// A WhatsApp chat identifier, bare (`...@s.whatsapp.net`) or group
 /// (`...@g.us`). Newtype so jid strings do not leak into the routing layers.
@@ -97,6 +104,11 @@ impl MediaRef {
     pub fn kind(&self) -> MediaKind {
         self.kind
     }
+
+    /// Roughly what this handle keeps in memory: the retained protobuf.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.message.encoded_len() as usize
+    }
 }
 
 /// Owned description of an attachment: everything the log writer and the
@@ -137,6 +149,12 @@ pub struct Inbound {
     pub media: Option<MediaDesc>,
     /// Id of the quoted message, from `context_info.stanza_id`.
     pub quoted_id: Option<String>,
+    /// This message's event in the activity record, set by the inbound gate.
+    /// Ids are chosen by the sender and can repeat; this cannot.
+    pub activity_seq: Option<u64>,
+    /// Delivered from the server's offline queue rather than live. Such a
+    /// stanza can be arbitrarily old, so it never establishes an identity.
+    pub is_offline: bool,
 }
 
 /// Connection and pairing events from whatsapp-rust, reduced to what the
@@ -158,10 +176,12 @@ pub enum ConnEvent {
     Connected,
     /// The transport ended; the client reconnects on its own.
     Disconnected { reason: String },
-    /// The server refused the connection.
+    /// The server refused the connection; `retryable` when the client keeps
+    /// trying by itself.
     ConnectFailure {
         reason: String,
         message: Option<String>,
+        retryable: bool,
     },
     /// Temporary ban; `detail` is the server's reason, `expire` the duration.
     TemporaryBan { detail: String, expire: Duration },
@@ -169,6 +189,8 @@ pub enum ConnEvent {
     StreamReplaced,
     /// The client version is no longer accepted.
     ClientOutdated,
+    /// The linked account's own display name changed or finished syncing.
+    PushName { name: String },
 }
 
 /// The result of converting one whatsapp-rust `Event` at the edge.
@@ -233,6 +255,7 @@ pub fn conn_event(event: &Event) -> Option<ConnEvent> {
         }) => Some(ConnEvent::ConnectFailure {
             reason: format!("{reason:?}"),
             message: message.clone(),
+            retryable: reason.should_reconnect(),
         }),
         Event::TemporaryBan(TemporaryBan {
             code,
@@ -245,6 +268,11 @@ pub fn conn_event(event: &Event) -> Option<ConnEvent> {
         }),
         Event::StreamReplaced(_) => Some(ConnEvent::StreamReplaced),
         Event::ClientOutdated(_) => Some(ConnEvent::ClientOutdated),
+        Event::SelfPushNameUpdated(SelfPushNameUpdated { new_name, .. }) => {
+            Some(ConnEvent::PushName {
+                name: new_name.clone(),
+            })
+        }
         _ => None,
     }
 }
@@ -365,7 +393,64 @@ pub fn inbound_from(inbound: &InboundMessage) -> Option<Inbound> {
         text,
         media,
         quoted_id,
+        activity_seq: None,
+        is_offline: info.is_offline,
     })
+}
+
+/// A message [`inbound_from`] has no body for, described for the activity
+/// view: a location, contact, poll, and so on. `None` for stanzas a person
+/// never sees as a message, such as key distribution and protocol control.
+pub fn unhandled_from(inbound: &InboundMessage) -> Option<(Inbound, &'static str)> {
+    let message = inbound.message.get_base_message();
+    if message.protocol_message.as_option().is_some() {
+        return None;
+    }
+    let kind = if message.location_message.as_option().is_some()
+        || message.live_location_message.as_option().is_some()
+    {
+        "location"
+    } else if message.contact_message.as_option().is_some()
+        || message.contacts_array_message.as_option().is_some()
+    {
+        "contact"
+    } else if message.poll_creation_message.as_option().is_some() {
+        "poll"
+    } else if message.event_message.as_option().is_some() {
+        "event"
+    } else if message.group_invite_message.as_option().is_some() {
+        "group_invite"
+    } else {
+        let mut rest = message.clone();
+        rest.sender_key_distribution_message = Default::default();
+        rest.fast_ratchet_key_sender_key_distribution_message = Default::default();
+        rest.message_context_info = Default::default();
+        if rest.encoded_len() == 0 {
+            return None;
+        }
+        "other"
+    };
+    let info = &inbound.info;
+    Some((
+        Inbound {
+            id: info.id.clone(),
+            chat: ChatId(info.source.chat.to_string()),
+            sender: info.source.sender.to_string(),
+            sender_alt: info.source.sender_alt.as_ref().map(ToString::to_string),
+            push_name: info.push_name.clone(),
+            timestamp: info.timestamp.to_rfc3339(),
+            timestamp_unix: info.timestamp.timestamp(),
+            from_me: info.source.is_from_me,
+            is_group: info.source.is_group,
+            kind: InboundKind::Other,
+            text: String::new(),
+            media: None,
+            quoted_id: None,
+            activity_seq: None,
+            is_offline: info.is_offline,
+        },
+        kind,
+    ))
 }
 
 fn quoted_from(ctx: &whatsapp_rust::buffa::MessageField<wa::ContextInfo>) -> Option<String> {
@@ -413,20 +498,137 @@ impl Connection {
     pub fn abort(&self) {
         self.handle.abort();
     }
+
+    /// The account of this connection's session, once it holds one: restored
+    /// from `session.db` at startup, or written there by pairing.
+    pub fn account(&self) -> Option<LinkedAccount> {
+        account_of(self.client.pn().as_ref(), &self.client.push_name())
+    }
+
+    /// Stop the bot and wait, within a bound, for the last reference to the
+    /// client to go, which closes its SQLite pool. Callers delete the session
+    /// afterwards, and an open pool could otherwise keep writing to it. Returns
+    /// whether the client was released inside the bound.
+    pub async fn shutdown(self) -> bool {
+        let Connection { handle, client } = self;
+        let released = Arc::downgrade(&client);
+        drop(client);
+        // A timeout drops the handle, which aborts the bot task.
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, handle.shutdown()).await;
+        let deadline = tokio::time::Instant::now() + RELEASE_GRACE;
+        while released.strong_count() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
+    }
 }
 
-/// Capacity of the event channels between the bot's event handler and the
-/// bridge's consumers.
-pub const EVENT_CHANNEL_CAPACITY: usize = 64;
+/// How long a graceful disconnect may take before the bot task is aborted.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// How long background tasks get to drop their client references.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
+
+/// The account named by a device store's phone jid and push name, device
+/// stripped. No jid means the store holds no linked session.
+fn account_of(pn: Option<&Jid>, push_name: &str) -> Option<LinkedAccount> {
+    let pn = pn?;
+    Some(LinkedAccount {
+        jid: pn.to_non_ad_string(),
+        push_name: (!push_name.is_empty()).then(|| push_name.to_string()),
+    })
+}
+
+/// Delete a linked-device session: `session.db` and the `-wal` and `-shm`
+/// files of its WAL mode, which hold recent device keys and Signal state. The
+/// database goes first: SQLite discards a WAL it finds beside an empty
+/// database, while a database left without its WAL would come back as an older
+/// session with rolled-back ratchets.
+pub fn remove_session(session_db: &Path) -> Result<()> {
+    let name = session_db
+        .file_name()
+        .with_context(|| format!("session path has no file name: {}", session_db.display()))?
+        .to_string_lossy()
+        .into_owned();
+    for file in [name.clone(), format!("{name}-wal"), format!("{name}-shm")] {
+        let path = session_db.with_file_name(file);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How long one media download may run, and the bound on the HTTP call under
+/// it. The default agent has no timeout, so without this a stalled CDN would
+/// pin a blocking thread after the download future was dropped.
+pub const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The library's HTTP client with its default buffers, plus timeouts.
+fn http_client(call_timeout: Duration) -> UreqHttpClient {
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .input_buffer_size(16 * 1024)
+        .output_buffer_size(16 * 1024)
+        .max_idle_connections(3)
+        .max_idle_connections_per_host(2)
+        .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+        .timeout_global(Some(call_timeout))
+        .build()
+        .into();
+    UreqHttpClient::with_agent(agent)
+}
+
+/// Feeds the client's events to the bridge. Runs inline on the client's
+/// dispatch path, so nothing here may wait: connection events go to their own
+/// unbounded channel, which carries only a handful and is never dropped, and
+/// messages go through the [`InboundGate`].
+struct BridgeEvents {
+    conn_tx: mpsc::UnboundedSender<ConnEvent>,
+    gate: Arc<InboundGate>,
+}
+
+impl EventHandler for BridgeEvents {
+    fn handle_event(&self, event: Arc<Event>) {
+        if let Event::Messages(batch) = &*event {
+            for message in batch.iter() {
+                match inbound_from(message) {
+                    Some(inbound) => self.gate.admit(inbound),
+                    None => {
+                        if let Some((inbound, kind)) = unhandled_from(message) {
+                            self.gate.watch_only(&inbound, kind);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        match convert_event(&event) {
+            Conversion::Messages(_) => {}
+            Conversion::Conn(conn) => {
+                let _ = self.conn_tx.send(conn);
+            }
+            Conversion::Ignored => {}
+        }
+    }
+}
 
 /// Build the bot over `session_db` and spawn it. `skip_history_sync` keeps
 /// startup cheap; QR/pairing events flow to `conn_tx`, inbound messages to
-/// `inbound_tx`. The returned [`Connection`] must stay alive for the bot to
-/// keep running.
+/// `gate`. The returned [`Connection`] must stay alive for the bot to keep
+/// running.
 pub async fn connect(
     session_db: &Path,
-    conn_tx: mpsc::Sender<ConnEvent>,
-    inbound_tx: mpsc::Sender<Inbound>,
+    conn_tx: mpsc::UnboundedSender<ConnEvent>,
+    gate: Arc<InboundGate>,
 ) -> Result<Connection> {
     let url = session_db
         .to_str()
@@ -434,31 +636,229 @@ pub async fn connect(
     let store = SqliteStore::new(url).await?;
     let bot = Bot::builder()
         .with_backend(store)
+        .with_http_client(http_client(MEDIA_DOWNLOAD_TIMEOUT))
         .skip_history_sync()
-        .on_event(move |event, _client| {
-            let conn_tx = conn_tx.clone();
-            let inbound_tx = inbound_tx.clone();
-            async move {
-                match convert_event(&event) {
-                    Conversion::Messages(messages) => {
-                        for message in messages {
-                            if inbound_tx.send(message).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Conversion::Conn(conn) => {
-                        let _ = conn_tx.send(conn).await;
-                    }
-                    Conversion::Ignored => {}
-                }
-            }
-        })
+        .with_event_handler(BridgeEvents { conn_tx, gate })
         .build()
         .await?;
     let handle = bot.spawn();
     let client = handle.client();
     Ok(Connection { handle, client })
+}
+
+/// What a failed send says about the message, so routing can decide without
+/// seeing whatsapp-rust's error types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendFailureKind {
+    /// The transport or session is down; nothing is known about the message.
+    Unavailable,
+    /// The request itself was refused, and repeating it will not change that.
+    Rejected,
+    /// Anything else, timeouts included: not evidence against the message.
+    Unknown,
+}
+
+/// The error a [`WaSink`] returns to classify a failed send.
+#[derive(Debug)]
+pub struct SendFailure {
+    pub kind: SendFailureKind,
+    detail: String,
+}
+
+impl SendFailure {
+    pub fn new(kind: SendFailureKind, detail: impl Into<String>) -> Self {
+        SendFailure {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// The kind of a send error; an unclassified one is [`SendFailureKind::Unknown`].
+    pub fn kind_of(error: &anyhow::Error) -> SendFailureKind {
+        error
+            .downcast_ref::<SendFailure>()
+            .map_or(SendFailureKind::Unknown, |failure| failure.kind)
+    }
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for SendFailure {}
+
+/// Classify a library send error. Only a refusal that names this request
+/// counts as [`SendFailureKind::Rejected`].
+fn classify_send_error(error: &SendError) -> SendFailureKind {
+    if matches!(error, SendError::NotLoggedIn) || error.is_transport_unavailable() {
+        return SendFailureKind::Unavailable;
+    }
+    if error.is_timeout() {
+        return SendFailureKind::Unknown;
+    }
+    if matches!(error, SendError::InvalidRequest(_)) {
+        return SendFailureKind::Rejected;
+    }
+    error
+        .server_rejection()
+        .map_or(SendFailureKind::Unknown, |rejection| {
+            rejection_kind(rejection.code, rejection.error_type, rejection.backoff)
+        })
+}
+
+/// A 4xx refuses the request, except for session (401), timeout (408), and
+/// throttling (429) codes, and anything the server asks to be retried.
+fn rejection_kind(code: u16, error_type: Option<&str>, backoff: Option<u32>) -> SendFailureKind {
+    let refused = (400..500).contains(&code)
+        && !matches!(code, 401 | 408 | 429)
+        && error_type != Some("wait")
+        && backoff.is_none();
+    if refused {
+        SendFailureKind::Rejected
+    } else {
+        SendFailureKind::Unknown
+    }
+}
+
+/// Send text through a client, classifying any failure. Fails at once while
+/// the client is down rather than waiting inside the send for a reconnect.
+pub async fn send_text_via(client: &Arc<Client>, chat: &ChatId, text: &str) -> Result<String> {
+    if !client_usable(client) {
+        return Err(
+            SendFailure::new(SendFailureKind::Unavailable, "WhatsApp is not connected.").into(),
+        );
+    }
+    let to: Jid = chat.0.parse().map_err(|error| {
+        SendFailure::new(
+            SendFailureKind::Rejected,
+            format!("invalid chat jid {}: {error}", chat.0),
+        )
+    })?;
+    let message = wa::Message {
+        conversation: Some(text.to_owned()),
+        ..Default::default()
+    };
+    match client.send_message(to, message).await {
+        Ok(sent) => Ok(sent.message_id),
+        Err(error) => {
+            Err(SendFailure::new(classify_send_error(&error), format!("{error:#}")).into())
+        }
+    }
+}
+
+/// Whether a send could go out through this client right now.
+pub fn client_usable(client: &Client) -> bool {
+    client.is_connected() && client.is_logged_in()
+}
+
+/// The library's mapping for either side of a LID/phone pair. `Ok(None)` means
+/// the library has no entry; an error means it could not say.
+pub async fn lid_mapping_via(client: &Client, jid: &str) -> Result<Option<LidMapping>> {
+    let parsed: Jid = jid
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid jid {jid}: {error}"))?;
+    let entry = client
+        .get_lid_pn_entry(&parsed)
+        .await
+        .context("reading the library's LID mapping")?;
+    Ok(entry.map(|entry| LidMapping {
+        lid: entry.lid.to_string(),
+        phone: entry.phone_number.to_string(),
+    }))
+}
+
+/// Stops a [`LimitedFile`] once the download that owns it is abandoned.
+struct HaltOnDrop(Arc<AtomicBool>);
+
+impl Drop for HaltOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The file a download streams into. The library writes from a blocking thread
+/// that outlives a cancelled future, so this refuses further bytes once halted,
+/// and past `max_bytes` so an oversized body stops at the cap. A refused write
+/// also fails the library's next-host retry, which starts by truncating.
+struct LimitedFile {
+    file: std::fs::File,
+    written: u64,
+    max_bytes: u64,
+    halted: Arc<AtomicBool>,
+}
+
+impl LimitedFile {
+    fn check(&self, incoming: usize) -> std::io::Result<()> {
+        if self.halted.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("media download was abandoned"));
+        }
+        if self.written.saturating_add(incoming as u64) > self.max_bytes {
+            self.halted.store(true, Ordering::Release);
+            return Err(std::io::Error::other("media is over the size limit"));
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for LimitedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check(buf.len())?;
+        let written = self.file.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Seek for LimitedFile {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl DownloadWriter for LimitedFile {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)?;
+        self.written = len;
+        self.check(0)
+    }
+}
+
+/// Stream `media` into `to`, stopping at `max_bytes`. Dropping this future
+/// halts the blocking write behind it.
+pub async fn download_via(
+    client: &Client,
+    media: &MediaRef,
+    to: &Path,
+    max_bytes: u64,
+) -> Result<u64> {
+    let downloadable = media
+        .downloadable()
+        .with_context(|| format!("message has no {:?} media to download", media.kind()))?;
+    let file = std::fs::File::create(to).with_context(|| format!("creating {}", to.display()))?;
+    let halted = Arc::new(AtomicBool::new(false));
+    let _halt = HaltOnDrop(halted.clone());
+    let writer = LimitedFile {
+        file,
+        written: 0,
+        max_bytes,
+        halted,
+    };
+    let writer = client.download_to_writer(downloadable, writer).await?;
+    let bytes = writer
+        .file
+        .metadata()
+        .with_context(|| format!("statting {}", to.display()))?
+        .len();
+    if bytes == 0 {
+        bail!("download of {:?} media wrote no bytes", media.kind());
+    }
+    Ok(bytes)
 }
 
 /// The live [`WaSink`] over `whatsapp_rust::Client`.
@@ -474,40 +874,47 @@ impl WaClient {
 
 impl WaSink for WaClient {
     async fn send_text(&self, chat: &ChatId, text: &str) -> Result<String> {
-        let to: Jid = chat
-            .0
-            .parse()
-            .with_context(|| format!("invalid chat jid: {}", chat.0))?;
-        let message = wa::Message {
-            conversation: Some(text.to_owned()),
-            ..Default::default()
-        };
-        let sent = self.client.send_message(to, message).await?;
-        Ok(sent.message_id)
+        send_text_via(&self.client, chat, text).await
+    }
+
+    async fn lid_mapping(&self, jid: &str) -> Result<Option<LidMapping>> {
+        lid_mapping_via(&self.client, jid).await
     }
 
     async fn download(&self, media: &MediaRef, to: &Path) -> Result<u64> {
-        let downloadable = media
-            .downloadable()
-            .with_context(|| format!("message has no {:?} media to download", media.kind()))?;
-        let file =
-            std::fs::File::create(to).with_context(|| format!("creating {}", to.display()))?;
-        let file = self.client.download_to_writer(downloadable, file).await?;
-        let bytes = file
-            .metadata()
-            .with_context(|| format!("statting {}", to.display()))?
-            .len();
-        if bytes == 0 {
-            bail!("download of {:?} media wrote no bytes", media.kind());
-        }
-        Ok(bytes)
+        download_via(&self.client, media, to, u64::MAX).await
     }
+}
+
+/// One LID/phone pair as the WhatsApp library holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LidMapping {
+    /// The LID user part.
+    pub lid: String,
+    /// The phone number user part.
+    pub phone: String,
 }
 
 /// Sending and downloading through a small async trait, so tests substitute a
 /// recording stub for the live WhatsApp client.
 pub trait WaSink: Send + Sync {
-    /// Send `text` to `chat`; returns the WhatsApp message id.
+    /// Wait until a send could go out; returns whether it had to wait. A sink
+    /// whose client comes and goes parks here, so callers can re-check their
+    /// intent after the wait.
+    fn ready(&self) -> impl std::future::Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
+    /// The library's LID/phone mapping for a `lid` or phone jid. `Ok(None)`
+    /// means it has no entry; an error means it could not answer, which must
+    /// never be read as the absence of a contradiction.
+    fn lid_mapping(
+        &self,
+        _jid: &str,
+    ) -> impl std::future::Future<Output = Result<Option<LidMapping>>> + Send {
+        async { Ok(None) }
+    }
+    /// Send `text` to `chat`; returns the WhatsApp message id. A failure may
+    /// carry a [`SendFailure`] saying what it means for the message.
     fn send_text(
         &self,
         chat: &ChatId,
@@ -601,6 +1008,46 @@ mod tests {
     }
 
     #[test]
+    fn the_offline_flag_survives_conversion() {
+        let body = || wa::Message {
+            conversation: Some("hello".to_string()),
+            ..Default::default()
+        };
+        assert!(!inbound_from(&as_inbound(body())).unwrap().is_offline);
+        let offline = InboundMessage::builder()
+            .message(Arc::new(body()))
+            .info(Arc::new(MessageInfo {
+                is_offline: true,
+                ..message_info()
+            }))
+            .build();
+        assert!(inbound_from(&offline).unwrap().is_offline);
+    }
+
+    #[test]
+    fn content_the_bridge_does_not_extract_is_described_for_the_view() {
+        let location = wa::Message {
+            location_message: buffa::MessageField::some(Default::default()),
+            ..Default::default()
+        };
+        let (inbound, kind) = unhandled_from(&as_inbound(location)).expect("a location");
+        assert_eq!(kind, "location");
+        assert_eq!(inbound.id, "3EB0FAKE");
+        assert!(inbound.text.is_empty() && inbound.media.is_none());
+
+        let protocol = wa::Message {
+            protocol_message: buffa::MessageField::some(Default::default()),
+            ..Default::default()
+        };
+        assert!(unhandled_from(&as_inbound(protocol)).is_none());
+        let keys = wa::Message {
+            sender_key_distribution_message: buffa::MessageField::some(Default::default()),
+            ..Default::default()
+        };
+        assert!(unhandled_from(&as_inbound(keys)).is_none());
+    }
+
+    #[test]
     fn conn_event_converts_failures_with_details() {
         let ban = Event::TemporaryBan(
             TemporaryBan::builder()
@@ -622,11 +1069,15 @@ mod tests {
                 .message("try later".to_string())
                 .build(),
         );
-        let Conversion::Conn(ConnEvent::ConnectFailure { reason, message }) =
-            convert_event(&failure)
+        let Conversion::Conn(ConnEvent::ConnectFailure {
+            reason,
+            message,
+            retryable,
+        }) = convert_event(&failure)
         else {
             panic!("expected a connect failure event");
         };
+        assert!(retryable, "the client retries a service outage itself");
         assert_eq!(
             reason,
             format!("{:?}", ConnectFailureReason::ServiceUnavailable)
@@ -650,6 +1101,458 @@ mod tests {
             convert_event(&outdated),
             Conversion::Conn(ConnEvent::ClientOutdated)
         ));
+    }
+
+    #[test]
+    fn a_terminal_connect_failure_is_not_retryable() {
+        let failure = Event::ConnectFailure(
+            ConnectFailure::builder()
+                .reason(ConnectFailureReason::BadUserAgent)
+                .build(),
+        );
+        assert!(matches!(
+            convert_event(&failure),
+            Conversion::Conn(ConnEvent::ConnectFailure {
+                retryable: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_self_push_name_update_converts() {
+        let update = Event::SelfPushNameUpdated(
+            SelfPushNameUpdated::builder()
+                .from_server(true)
+                .old_name(String::new())
+                .new_name("Alex".to_string())
+                .build(),
+        );
+        assert!(matches!(
+            convert_event(&update),
+            Conversion::Conn(ConnEvent::PushName { name }) if name == "Alex"
+        ));
+    }
+
+    #[test]
+    fn the_account_strips_the_device_and_treats_an_empty_name_as_unknown() {
+        let pn = jid("5511987654321:12@s.whatsapp.net");
+        assert_eq!(
+            account_of(Some(&pn), "Alex"),
+            Some(LinkedAccount {
+                jid: "5511987654321@s.whatsapp.net".to_string(),
+                push_name: Some("Alex".to_string()),
+            })
+        );
+        assert_eq!(account_of(Some(&pn), "").unwrap().push_name, None);
+        assert_eq!(account_of(None, "Alex"), None);
+    }
+
+    #[test]
+    fn removing_a_session_takes_its_sidecars_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        for name in [
+            "session.db",
+            "session.db-wal",
+            "session.db-shm",
+            "settings.json",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        remove_session(&db).unwrap();
+        for name in ["session.db", "session.db-wal", "session.db-shm"] {
+            assert!(!dir.path().join(name).exists(), "{name} must be gone");
+        }
+        assert!(dir.path().join("settings.json").exists());
+        remove_session(&db).expect("removing an absent session is a no-op");
+    }
+
+    #[tokio::test]
+    async fn a_removed_session_leaves_no_key_material_for_the_next_pairing() {
+        use whatsapp_rust::store::traits::SignalStore;
+        let live = tempfile::tempdir().unwrap();
+        let store = SqliteStore::new(live.path().join("session.db").to_str().unwrap())
+            .await
+            .unwrap();
+        store.put_identity("peer.0", [7; 32]).await.unwrap();
+        // An open store keeps recent commits in the WAL: copy that on-disk
+        // state, which is what a session left behind looks like.
+        let left = tempfile::tempdir().unwrap();
+        for name in ["session.db", "session.db-wal", "session.db-shm"] {
+            std::fs::copy(live.path().join(name), left.path().join(name)).unwrap();
+        }
+        drop(store);
+        assert!(
+            std::fs::metadata(left.path().join("session.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+
+        let db = left.path().join("session.db");
+        remove_session(&db).unwrap();
+        for name in ["session.db", "session.db-wal", "session.db-shm"] {
+            assert!(!left.path().join(name).exists(), "{name} must be gone");
+        }
+        let next = SqliteStore::new(db.to_str().unwrap()).await.unwrap();
+        assert_eq!(next.load_identity("peer.0").await.unwrap(), None);
+    }
+
+    /// A real client over a real store, never started, so nothing connects.
+    async fn offline_client(dir: &Path) -> (Bot, Arc<Client>) {
+        use whatsapp_rust::store::traits::LidPnMappingEntry;
+        let store = SqliteStore::new(dir.join("session.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let bot = Bot::builder()
+            .with_backend(store)
+            .skip_history_sync()
+            .build()
+            .await
+            .unwrap();
+        bot.client()
+            .persistence_manager()
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "12345678901234".to_string(),
+                phone_number: "447700900123".to_string(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        let client = bot.client();
+        (bot, client)
+    }
+
+    /// Lookups through a real client; everything else is unused.
+    struct ClientLookups(Arc<Client>);
+
+    impl WaSink for ClientLookups {
+        async fn send_text(&self, _chat: &ChatId, _text: &str) -> Result<String> {
+            bail!("not used")
+        }
+
+        async fn lid_mapping(&self, jid: &str) -> Result<Option<LidMapping>> {
+            lid_mapping_via(&self.0, jid).await
+        }
+
+        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
+            bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lid_resolves_through_the_librarys_own_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_bot, client) = offline_client(dir.path()).await;
+        let sink = ClientLookups(client);
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "12345678901234")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("447700900123")
+        );
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "99999999999999")
+                .await
+                .unwrap(),
+            None,
+            "unmapped stays unresolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_lid_no_longer_resolves_to_the_number() {
+        use whatsapp_rust::lid_pn_cache::LearningSource;
+        let dir = tempfile::tempdir().unwrap();
+        let (_bot, client) = offline_client(dir.path()).await;
+        // offline_client seeded 12345678901234 -> 447700900123, the old owner.
+        for source in [
+            LearningSource::Usync,
+            LearningSource::PeerLidMessage,
+            LearningSource::PeerPnMessage,
+        ] {
+            client
+                .add_lid_pn_mapping("77777777777777", "447700900123", source)
+                .await
+                .unwrap();
+        }
+        let forward = client
+            .get_lid_pn_entry(&jid("447700900123@s.whatsapp.net"))
+            .await
+            .unwrap()
+            .map(|entry| entry.lid.to_string());
+        assert_eq!(forward.as_deref(), Some("77777777777777"));
+        let sink = ClientLookups(client);
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "12345678901234")
+                .await
+                .unwrap(),
+            None,
+            "a LID the number moved away from must not resolve to it"
+        );
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "77777777777777")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("447700900123")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_lid_learned_through_the_cache_path_stays_unresolved() {
+        use whatsapp_rust::lid_pn_cache::LearningSource;
+        let dir = tempfile::tempdir().unwrap();
+        let (_bot, client) = offline_client(dir.path()).await;
+        let phone = "447700900123";
+        client
+            .add_lid_pn_mapping("40000000000001", phone, LearningSource::PeerLidMessage)
+            .await
+            .unwrap();
+        client
+            .add_lid_pn_mapping("40000000000002", phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        client
+            .add_lid_pn_mapping("40000000000002", phone, LearningSource::PeerLidMessage)
+            .await
+            .unwrap();
+        let sink = ClientLookups(client);
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "40000000000001")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::route_in::confirmed_lid_phone(&sink, "40000000000002")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(phone)
+        );
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_request_counts_as_rejected() {
+        use whatsapp_rust::request::IqError;
+        let classify = |error: SendError| classify_send_error(&error);
+        let server = |code, error_type: Option<&str>, backoff| {
+            SendError::Iq(IqError::ServerError {
+                code,
+                text: String::new(),
+                error_type: error_type.map(ToString::to_string),
+                backoff,
+            })
+        };
+        assert_eq!(
+            classify(SendError::InvalidRequest("bad jid".to_string())),
+            SendFailureKind::Rejected
+        );
+        assert_eq!(classify(server(403, None, None)), SendFailureKind::Rejected);
+        assert_eq!(
+            classify(server(406, Some("cancel"), None)),
+            SendFailureKind::Rejected
+        );
+
+        assert_eq!(
+            classify(SendError::NotLoggedIn),
+            SendFailureKind::Unavailable
+        );
+        assert_eq!(
+            classify(SendError::Iq(IqError::NotConnected)),
+            SendFailureKind::Unavailable
+        );
+        assert_eq!(
+            classify(SendError::Iq(IqError::InternalChannelClosed)),
+            SendFailureKind::Unavailable
+        );
+        assert_eq!(
+            classify(SendError::Iq(IqError::Timeout)),
+            SendFailureKind::Unknown
+        );
+        for transient in [
+            server(401, None, None),
+            server(408, None, None),
+            server(429, None, None),
+            server(500, None, None),
+            server(503, None, None),
+            server(403, Some("wait"), None),
+            server(403, None, Some(30)),
+        ] {
+            assert_eq!(classify(transient), SendFailureKind::Unknown);
+        }
+        assert_eq!(
+            classify(SendError::Internal(anyhow::anyhow!("encrypt failed"))),
+            SendFailureKind::Unknown
+        );
+    }
+
+    #[test]
+    fn an_unclassified_send_error_is_unknown() {
+        assert_eq!(
+            SendFailure::kind_of(&anyhow::anyhow!("boom")),
+            SendFailureKind::Unknown
+        );
+        let rejected: anyhow::Error = SendFailure::new(SendFailureKind::Rejected, "no").into();
+        assert_eq!(SendFailure::kind_of(&rejected), SendFailureKind::Rejected);
+    }
+
+    #[test]
+    fn a_limited_file_stops_at_the_cap_and_after_a_halt() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let halted = Arc::new(AtomicBool::new(false));
+        let mut file = LimitedFile {
+            file: std::fs::File::create(dir.path().join("media")).unwrap(),
+            written: 0,
+            max_bytes: 10,
+            halted: halted.clone(),
+        };
+        file.write_all(&[1; 10]).unwrap();
+        assert!(file.write_all(&[1; 1]).is_err(), "over the cap");
+        assert_eq!(
+            std::fs::metadata(dir.path().join("media")).unwrap().len(),
+            10
+        );
+        assert!(halted.load(Ordering::Acquire));
+        assert!(
+            DownloadWriter::truncate(&mut file, 0).is_err(),
+            "the next host's attempt is refused before it fetches"
+        );
+    }
+
+    #[test]
+    fn dropping_a_download_halts_its_blocking_writer() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let halted = Arc::new(AtomicBool::new(false));
+        let guard = HaltOnDrop(halted.clone());
+        let mut file = LimitedFile {
+            file: std::fs::File::create(dir.path().join("media")).unwrap(),
+            written: 0,
+            max_bytes: u64::MAX,
+            halted,
+        };
+        file.write_all(b"before").unwrap();
+        drop(guard);
+        assert!(file.write_all(b"after").is_err());
+    }
+
+    /// The bound the blocking download thread relies on: a CDN that goes
+    /// quiet mid-body must end the read. Loopback only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_body_ends_at_the_http_timeout() {
+        use whatsapp_rust::http::{HttpClient, HttpRequest};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial");
+            let _ = stream.flush();
+            // Hold the socket open, sending nothing more.
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let started = std::time::Instant::now();
+        let read = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let client = http_client(Duration::from_millis(500));
+            let mut response = client.execute_streaming(HttpRequest::get(url)).unwrap();
+            let mut body = Vec::new();
+            response.body.read_to_end(&mut body)
+        })
+        .await
+        .unwrap();
+        assert!(read.is_err(), "the stalled read must fail");
+        let elapsed = started.elapsed();
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_never_holds_back_connection_events() {
+        use whatsapp_rust::types::events::{BatchOrigin, MessageBatch};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::settings::SettingsStore::new(dir.path().join("settings.json")).unwrap();
+        store.set_record("12036300001@g.us", true).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(crate::discovery::ChatRegistry::new()));
+        let (gate, mut queue) = InboundGate::new(seen.clone(), store.recorded());
+        let gate = Arc::new(gate);
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        let events = BridgeEvents {
+            conn_tx,
+            gate: gate.clone(),
+        };
+        let burst = crate::inbound::INBOUND_QUEUE_MESSAGES + 25;
+        for n in 0..burst {
+            let mut info = message_info();
+            info.id = format!("id-{n}");
+            let inbound = InboundMessage::builder()
+                .message(Arc::new(wa::Message {
+                    conversation: Some("hello".to_string()),
+                    ..Default::default()
+                }))
+                .info(Arc::new(info))
+                .build();
+            let batch = MessageBatch::builder()
+                .messages(Arc::from(vec![inbound]))
+                .origin(BatchOrigin::Live)
+                .build();
+            // Nothing reads the queue, as when the router is busy.
+            events.handle_event(Arc::new(Event::Messages(batch)));
+        }
+        events.handle_event(Arc::new(Event::StreamReplaced(
+            StreamReplaced::builder().build(),
+        )));
+        assert_eq!(conn_rx.recv().await, Some(ConnEvent::StreamReplaced));
+        assert_eq!(gate.dropped(), 25, "overflow is dropped and counted");
+        for n in 0..crate::inbound::INBOUND_QUEUE_MESSAGES {
+            let queued = tokio::time::timeout(Duration::from_secs(5), queue.recv())
+                .await
+                .expect("a message is queued")
+                .unwrap();
+            assert_eq!(queued.id, format!("id-{n}"), "in order");
+        }
+    }
+
+    /// The old store outliving its deletion must not disturb the new session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_release_of_the_old_store_leaves_the_new_session_intact() {
+        use whatsapp_rust::store::traits::SignalStore;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let old = SqliteStore::new(db.to_str().unwrap()).await.unwrap();
+        old.put_identity("old.0", [1; 32]).await.unwrap();
+
+        remove_session(&db).unwrap();
+        let new = SqliteStore::new(db.to_str().unwrap()).await.unwrap();
+        new.put_identity("new.0", [2; 32]).await.unwrap();
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        new.put_identity("new.1", [3; 32]).await.unwrap();
+
+        // The on-disk state as a crash would leave it.
+        let crash = tempfile::tempdir().unwrap();
+        for name in ["session.db", "session.db-wal", "session.db-shm"] {
+            let _ = std::fs::copy(dir.path().join(name), crash.path().join(name));
+        }
+        let reopened = SqliteStore::new(crash.path().join("session.db").to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(reopened.load_identity("new.0").await.unwrap().is_some());
+        assert!(reopened.load_identity("new.1").await.unwrap().is_some());
+        assert_eq!(reopened.load_identity("old.0").await.unwrap(), None);
     }
 
     #[test]

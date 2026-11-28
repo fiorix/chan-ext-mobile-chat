@@ -10,6 +10,8 @@ mod store;
 mod structured;
 #[cfg(feature = "whatsapp")]
 mod whatsapp;
+#[cfg(feature = "whatsapp")]
+mod whatsapp_cli;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -52,7 +54,7 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:0")]
     listen: SocketAddr,
     /// Defaults to <chan-home>/mobile-chat.toml.
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Private conversation storage. Defaults to <chan-home>/mobile-chat.
     #[arg(long)]
@@ -65,6 +67,9 @@ struct Cli {
 enum Mode {
     /// Communicate with the user's Mobile Chat conversation.
     Agent(helper::AgentCli),
+    /// Inspect the running extension's WhatsApp bridge. Read-only.
+    #[cfg(feature = "whatsapp")]
+    Whatsapp(whatsapp_cli::WhatsappCli),
 }
 
 struct AppState {
@@ -276,8 +281,13 @@ impl Tenant {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Mode::Agent(agent)) = cli.mode {
-        return helper::run(agent).await;
+    match cli.mode {
+        Some(Mode::Agent(agent)) => return helper::run(agent).await,
+        #[cfg(feature = "whatsapp")]
+        Some(Mode::Whatsapp(command)) => {
+            return whatsapp_cli::run(cli.config.as_deref(), command).await;
+        }
+        None => {}
     }
     if !cli.listen.is_ipv4() || !cli.listen.ip().is_loopback() {
         bail!("--listen must use IPv4 loopback");
@@ -506,17 +516,49 @@ enum ClientAction {
         conversation_id: Option<String>,
     },
     #[cfg(feature = "whatsapp")]
+    WhatsappAllowlist,
+    /// The operator vouches that a LID is this number.
+    #[cfg(feature = "whatsapp")]
+    WhatsappTrustSender {
+        lid: String,
+        number: String,
+    },
+    #[cfg(feature = "whatsapp")]
     WhatsappAllow {
         number: String,
         allow: bool,
     },
+    /// Open or close this socket's live Activity feed.
+    #[cfg(feature = "whatsapp")]
+    WhatsappWatch {
+        subscribe: bool,
+    },
+    /// Activity events after a sequence number.
+    #[cfg(feature = "whatsapp")]
+    WhatsappWatchBackfill {
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+        /// Return this chat's held history instead.
+        #[serde(default)]
+        chat: Option<String>,
+        /// Return the held connection events instead.
+        #[serde(default)]
+        system: bool,
+    },
 }
+
+/// A control socket's Activity feed, present only while its view is open.
+#[cfg(feature = "whatsapp")]
+type WatchFeed = Option<broadcast::Receiver<Arc<whatsapp_bridge::activity::Event>>>;
 
 async fn handle_client(
     tenant: &Arc<Tenant>,
     context: &mut BrowserContext,
     active: &mut Option<String>,
     #[cfg(feature = "whatsapp")] whatsapp: Option<&whatsapp::Whatsapp>,
+    #[cfg(feature = "whatsapp")] watch_feed: &mut WatchFeed,
     request: ClientRequest,
 ) -> Result<Value> {
     tenant.runtime.ensure_active()?;
@@ -695,12 +737,47 @@ async fn handle_client(
                 .await
         }
         #[cfg(feature = "whatsapp")]
+        ClientAction::WhatsappAllowlist => {
+            whatsapp.context("WhatsApp is disabled.")?.allowlist().await
+        }
+        #[cfg(feature = "whatsapp")]
+        ClientAction::WhatsappTrustSender { lid, number } => {
+            whatsapp
+                .context("WhatsApp is disabled.")?
+                .trust_sender(&lid, &number)
+                .await
+        }
+        #[cfg(feature = "whatsapp")]
         ClientAction::WhatsappAllow { number, allow } => {
             whatsapp
                 .context("WhatsApp is disabled.")?
                 .set_allow(&number, allow)
                 .await
         }
+        #[cfg(feature = "whatsapp")]
+        ClientAction::WhatsappWatch { subscribe } => {
+            let whatsapp = whatsapp.context("WhatsApp is disabled.")?;
+            if subscribe {
+                let (overview, live) = whatsapp.watch_subscribe()?;
+                *watch_feed = Some(live);
+                Ok(overview)
+            } else {
+                *watch_feed = None;
+                Ok(json!({"subscribed": false}))
+            }
+        }
+        #[cfg(feature = "whatsapp")]
+        ClientAction::WhatsappWatchBackfill {
+            after,
+            limit,
+            chat,
+            system,
+        } => whatsapp.context("WhatsApp is disabled.")?.watch_backfill(
+            after,
+            limit,
+            chat.as_deref(),
+            system,
+        ),
     }
 }
 
@@ -723,6 +800,8 @@ async fn serve_control(
             rx
         }
     };
+    #[cfg(feature = "whatsapp")]
+    let mut watch_feed: WatchFeed = None;
     let mut context = BrowserContext::default();
     let mut active = None;
     if send_json(&mut sink, tenant.snapshot(None, persistent))
@@ -770,6 +849,37 @@ async fn serve_control(
                 #[cfg(not(feature = "whatsapp"))]
                 let _ = changed;
             }
+            watched = async {
+                #[cfg(feature = "whatsapp")]
+                {
+                    match &mut watch_feed {
+                        Some(feed) => feed.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                #[cfg(not(feature = "whatsapp"))]
+                {
+                    std::future::pending::<Result<(), std::convert::Infallible>>().await
+                }
+            } => {
+                #[cfg(feature = "whatsapp")]
+                {
+                    let frame = match watched {
+                        Ok(event) => json!({"type": "whatsapp_watch", "event": &*event}),
+                        // The client recovers what it missed with a backfill.
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            json!({"type": "whatsapp_watch_lagged", "missed": missed})
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            watch_feed = None;
+                            continue;
+                        }
+                    };
+                    if send_json(&mut sink, frame).await.is_err() { return; }
+                }
+                #[cfg(not(feature = "whatsapp"))]
+                let _ = watched;
+            }
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { return };
                 let Message::Text(text) = message else { continue };
@@ -782,6 +892,8 @@ async fn serve_control(
                             &mut active,
                             #[cfg(feature = "whatsapp")]
                             whatsapp.as_deref(),
+                            #[cfg(feature = "whatsapp")]
+                            &mut watch_feed,
                             request,
                         ).await {
                             Ok(result) => json!({"type": "result", "id": id, "ok": true, "result": result}),
