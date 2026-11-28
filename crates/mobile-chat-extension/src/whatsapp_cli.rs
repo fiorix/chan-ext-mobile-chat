@@ -96,7 +96,7 @@ async fn run_at(root: &Path, enabled: bool, action: Action) -> Result<()> {
 /// Resolves once whoever reads our stdout has gone. On an idle bridge there is
 /// nothing to write, so a write error would never reveal it. Never resolves
 /// for an output that cannot report this, such as a regular file.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn output_hangup() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     // A plain thread: the process exits without waiting for it.
@@ -110,8 +110,16 @@ async fn output_hangup() {
     let _ = rx.await;
 }
 
+/// Never resolves. Only Linux is known to report POLLHUP for a pipe whose
+/// reader closed; Darwin, for one, leaves the poll blocked. Without it, `watch`
+/// notices a departed reader by EPIPE on its next write.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+async fn output_hangup() {
+    std::future::pending().await
+}
+
 /// Block until `output` reports POLLERR or POLLHUP; `false` if it cannot.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn wait_for_hangup(output: impl std::os::fd::AsFd) -> bool {
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::io::Errno;
@@ -180,7 +188,7 @@ mod tests {
         assert!(Harness::try_parse_from(["x", "watch", "--boot", "7"]).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_closed_reader_is_a_hangup() {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -189,6 +197,14 @@ mod tests {
         assert!(!waiting.is_finished(), "an open reader is no hangup");
         drop(reader);
         assert!(waiting.join().unwrap());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[tokio::test]
+    async fn the_hangup_watcher_is_off_elsewhere() {
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(20), output_hangup()).await;
+        assert!(waited.is_err(), "no hangup without a known poll behavior");
     }
 
     #[cfg(unix)]

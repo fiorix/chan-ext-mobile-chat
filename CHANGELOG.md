@@ -34,6 +34,7 @@ Add a view-only record of the connection and of every message the linked device 
 - Add an Activity view to the WhatsApp panel with connection state, counters, a chat list, and per-chat feeds that keep the reading position. Control sockets receive events only while subscribed, recover from a lag or reconnect by sequence number, and never replay a feed request on a new socket. The browser holds full text only for the open chat, within a byte budget, so a busy record stays usable on a phone.
 - Add `whatsapp watch` and `whatsapp status`, attached through a private Unix socket under the bridge root that discards client input and takes no lock from the CLI. Neutralize controls, bidi, format characters, and blank fillers in formatted output and in `--json`, keeping zero-width joiners and the three subdivision flags so emoji display normally. Add `--after` and `--boot` to resume, print gaps, exit when the output's reader leaves even on an idle bridge, and exit nonzero when the session is lost.
 - Label groups from one `get_participating` query per linked session, in memory only.
+- Watch for a departed reader on an idle bridge only on Linux and Android, where poll reports a pipe whose reader closed. Darwin does not, and the blocked poll hung the macOS tests, so other systems notice at the next write.
 
 ### Structured Claude replies
 

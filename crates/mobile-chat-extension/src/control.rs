@@ -120,7 +120,7 @@ impl Cs {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub async fn set_test_socket(&self, window: &str, socket: PathBuf) {
         self.sockets.lock().await.insert(window.into(), socket);
     }
