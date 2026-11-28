@@ -769,6 +769,67 @@ pub async fn lid_mapping_via(client: &Client, jid: &str) -> Result<Option<LidMap
     }))
 }
 
+/// A real client over a real store at `session_db`, built but never run, so
+/// nothing connects. Building spawns the library's load of the store's LID
+/// mapping into its cache; this returns only after that load has finished.
+/// Left to run whenever it is scheduled, the load can read the store before a
+/// newer mapping for a number is written and apply it after, and when both
+/// mappings carry the same second the stale one becomes the number's LID.
+#[cfg(test)]
+pub(crate) async fn offline_bot(session_db: &Path) -> (Bot, Arc<Client>) {
+    let started = Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+    let store = SqliteStore::new(session_db.to_str().unwrap())
+        .await
+        .unwrap();
+    let bot = Bot::builder()
+        .with_backend(store)
+        .with_runtime(StartupTasks(started.clone()))
+        .skip_history_sync()
+        .build()
+        .await
+        .unwrap();
+    let mut tasks = started.lock().unwrap().take().unwrap();
+    // The cache load, then the background saver, which runs until shutdown.
+    assert_eq!(tasks.len(), 2, "the library's startup tasks changed");
+    tasks.swap_remove(0).await.unwrap();
+    let client = bot.client();
+    (bot, client)
+}
+
+/// Tokio, keeping a handle to each task spawned while the slot is `Some`.
+#[cfg(test)]
+struct StartupTasks(Arc<std::sync::Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>>);
+
+#[cfg(test)]
+impl whatsapp_rust::Runtime for StartupTasks {
+    fn spawn(
+        &self,
+        future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> whatsapp_rust::wacore::runtime::AbortHandle {
+        let task = tokio::spawn(future);
+        let abort = task.abort_handle();
+        if let Some(tasks) = self.0.lock().unwrap().as_mut() {
+            tasks.push(task);
+        }
+        whatsapp_rust::wacore::runtime::AbortHandle::new(move || abort.abort())
+    }
+
+    fn sleep(&self, duration: Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        whatsapp_rust::Runtime::sleep(&whatsapp_rust::TokioRuntime, duration)
+    }
+
+    fn spawn_blocking(
+        &self,
+        f: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        whatsapp_rust::Runtime::spawn_blocking(&whatsapp_rust::TokioRuntime, f)
+    }
+
+    fn yield_now(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        None
+    }
+}
+
 /// Stops a [`LimitedFile`] once the download that owns it is abandoned.
 struct HaltOnDrop(Arc<AtomicBool>);
 
@@ -1199,19 +1260,11 @@ mod tests {
         assert_eq!(next.load_identity("peer.0").await.unwrap(), None);
     }
 
-    /// A real client over a real store, never started, so nothing connects.
+    /// An offline client whose store maps 12345678901234 to 447700900123.
     async fn offline_client(dir: &Path) -> (Bot, Arc<Client>) {
         use whatsapp_rust::store::traits::LidPnMappingEntry;
-        let store = SqliteStore::new(dir.join("session.db").to_str().unwrap())
-            .await
-            .unwrap();
-        let bot = Bot::builder()
-            .with_backend(store)
-            .skip_history_sync()
-            .build()
-            .await
-            .unwrap();
-        bot.client()
+        let (bot, client) = offline_bot(&dir.join("session.db")).await;
+        client
             .persistence_manager()
             .backend()
             .put_lid_mapping(&LidPnMappingEntry {
@@ -1223,7 +1276,6 @@ mod tests {
             })
             .await
             .unwrap();
-        let client = bot.client();
         (bot, client)
     }
 

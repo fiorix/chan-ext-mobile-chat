@@ -3985,18 +3985,10 @@ mod tests {
         assert_eq!((total, aided), (WALK_PATHS, WALK_PATHS_NEEDING_TRUST));
     }
 
-    /// A real library client over a real store, never started, so nothing
-    /// connects, answering the fixture's lookups.
+    /// An offline library client answering the fixture's lookups.
     async fn real_library(fixture: &Fixture) -> (Bot, Arc<Client>) {
-        let db = fixture.root.path().join("session.db");
-        let store = SqliteStore::new(db.to_str().unwrap()).await.unwrap();
-        let bot = Bot::builder()
-            .with_backend(store)
-            .skip_history_sync()
-            .build()
-            .await
-            .unwrap();
-        let client = bot.client();
+        let (bot, client) =
+            crate::client::offline_bot(&fixture.root.path().join("session.db")).await;
         *fixture.sink.library.lock().unwrap() = Some(client.clone());
         (bot, client)
     }
