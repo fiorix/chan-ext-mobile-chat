@@ -29,6 +29,11 @@ Add a view-only record of the connection and of every message the linked device 
 - Add `whatsapp watch` and `whatsapp status`, attached through a private Unix socket under the bridge root that discards client input and takes no lock from the CLI. Neutralize controls, bidi, format characters, and blank fillers in formatted output and in `--json`, keeping zero-width joiners and the three subdivision flags so emoji display normally. Add `--after` and `--boot` to resume, print gaps, exit when the output's reader leaves even on an idle bridge, and exit nonzero when the session is lost.
 - Label groups from one `get_participating` query per linked session, in memory only.
 
+### Structured Claude replies
+
+- Give each streamed Claude text block one entry from its first delta to the reply. The CLI commits one assistant message per content block without a stream index, so keying commits by content position duplicated an answer after a thinking block (as `progress` and `reply`) and merged separate text blocks of one response. Commits now claim the open streamed block of the same response, a replayed response restarts its blocks in their entries and puts back text already committed if it is abandoned again, and blank text no longer displaces the reply. Entries already stored are left as they are.
+- Replace a partial the CLI abandons when it retries a failed, stalled, or overloaded stream under a new message id or falls back to a non-streaming request: the retry's first text takes the partial's entry instead of leaving it beside the reply as `progress`. The fallback case relies on the `abandoned_blocks` mark on the CLI's synthetic `message_stop`. Only the immediate retry may take it: a completed response, a tool call, or the end of the turn ends that window, so a later answer never lands above what came in between. A partial that no retry replaces stays visible as `progress`, and subagent text never takes its entry.
+
 ## 2026-11-11
 
 ### v0.4.0

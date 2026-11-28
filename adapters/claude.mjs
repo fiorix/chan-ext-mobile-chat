@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { launch, Questions, TextStream } from "./common.mjs";
 
-export async function createClaude(config, emit, fail) {
-  const { query } = await import("@anthropic-ai/claude-agent-sdk");
+export async function createClaude(
+  config,
+  emit,
+  fail,
+  sdk = () => import("@anthropic-ai/claude-agent-sdk"),
+) {
+  const { query } = await sdk();
   const questions = new Questions(emit);
   const texts = new TextStream(emit);
   let current = null;
@@ -11,8 +16,111 @@ export async function createClaude(config, emit, fail) {
   let wake;
   const queue = [];
   let lastText = null;
-  let streamId = null;
+  let response = null;
+  // Streamed text blocks that will never be committed, because the CLI gave
+  // up on their response and retried under a new id or without streaming.
+  // Only that retry's text takes their entries, replacing the partial text.
+  // A completed response or a tool call ends the retry, and a later block
+  // must not land above what came in between.
+  let orphans = [];
+  // Committed text per entry this turn, put back when a replay that reset an
+  // entry is abandoned before committing it again.
+  let committed = new Map();
   let interrupted = false;
+  // The CLI sends one assistant message per completed content block, all
+  // sharing the response id, and carrying no stream index. It sends that
+  // message after the block's deltas and before its content_block_stop, so
+  // the open block is the one being committed. When nothing is open (an
+  // interrupted block, or a run of text blocks the CLI joins into one), the
+  // oldest uncommitted text block is: blocks commit in index order.
+  function claim(message) {
+    const main = message.parent_tool_use_id === null;
+    if (response?.id !== message.message.id)
+      return (main && orphans.shift()) || randomUUID();
+    const open = response.keys.get(response.open);
+    const id = response.pending.includes(open) ? open : response.pending[0];
+    if (!id) return randomUUID();
+    response.pending.splice(response.pending.indexOf(id), 1);
+    return id;
+  }
+  function restore(id) {
+    if (committed.has(id))
+      texts.set(id, current, committed.get(id), "progress");
+  }
+  function abandon(ids) {
+    for (const id of ids) {
+      response.pending = response.pending.filter((other) => other !== id);
+      response.carried = response.carried.filter((other) => other !== id);
+      restore(id);
+      orphans.push(id);
+    }
+  }
+  function stream(message) {
+    const event = message.event;
+    if (event.type === "message_start") {
+      // A replayed message_start repeats its id; its blocks start over in
+      // the entries they had. Uncommitted blocks it does not stream again
+      // are carried until it commits or is abandoned.
+      const replay = response?.id === event.message.id ? response.keys : null;
+      if (response && !replay)
+        abandon([...response.pending, ...response.carried]);
+      response = {
+        id: event.message.id,
+        joined: message.text_runs_joined === true,
+        keys: new Map(),
+        pending: [],
+        carried: replay ? [...response.pending, ...response.carried] : [],
+        open: null,
+        replay,
+      };
+      return;
+    }
+    if (!response) return;
+    if (event.type === "content_block_start") {
+      response.open = event.index;
+      const previous = response.keys.get(event.index - 1);
+      if (
+        response.joined &&
+        event.content_block.type === "text" &&
+        response.pending.includes(previous)
+      )
+        response.keys.set(event.index, previous);
+    } else if (event.type === "content_block_stop") {
+      response.open = null;
+    } else if (
+      event.type === "message_stop" &&
+      message.abandoned_blocks?.api_message_id !== response.id
+    ) {
+      orphans = [];
+    } else if (event.type === "message_stop") {
+      // Blocks from this index on will never get an assistant message.
+      const from = message.abandoned_blocks.from_block_index;
+      const ids = new Set();
+      for (const [index, id] of response.keys)
+        if (index >= from && response.pending.includes(id)) ids.add(id);
+      // Carried blocks come after any block the replay reached.
+      abandon([...ids, ...response.carried]);
+    } else if (
+      event.type === "content_block_delta" &&
+      event.delta.type === "text_delta"
+    ) {
+      let id = response.keys.get(event.index);
+      if (!id) {
+        const replayed = response.replay?.get(event.index);
+        if (replayed && ![...response.keys.values()].includes(replayed))
+          id = replayed;
+        else if (!response.replay && message.parent_tool_use_id === null)
+          id = orphans.shift();
+        id ??= `${response.id}-${event.index}`;
+        orphans = orphans.filter((orphan) => orphan !== id);
+        response.carried = response.carried.filter((other) => other !== id);
+        response.keys.set(event.index, id);
+        response.pending.push(id);
+        texts.set(id, current, "", "stream");
+      }
+      texts.delta(id, current, event.delta.text);
+    }
+  }
   async function* prompts() {
     while (!closed) {
       if (!queue.length)
@@ -118,30 +226,31 @@ export async function createClaude(config, emit, fail) {
         }
         if (!current) continue;
         if (message.type === "stream_event") {
-          const event = message.event;
-          if (event.type === "message_start") streamId = event.message.id;
-          if (
-            event.type === "content_block_delta" &&
-            event.delta.type === "text_delta"
-          ) {
-            texts.delta(
-              `${streamId}-${event.index}`,
-              current,
-              event.delta.text,
-            );
-          }
+          stream(message);
         } else if (message.type === "assistant") {
           const hasTool = message.message.content.some(
             (block) => block.type === "tool_use",
           );
-          for (const [index, block] of message.message.content.entries()) {
+          // Text sent earlier in a tool-using response is progress too.
+          if (hasTool) {
+            orphans = [];
+            texts.progress();
+          }
+          for (const block of message.message.content) {
             if (block.type !== "text") continue;
-            const id = `${message.message.id}-${index}`;
+            const id = claim(message);
+            // Blank text is never shown; it must not displace the reply.
+            if (!block.text.trim()) continue;
             if (lastText && lastText.id !== id) texts.progress();
             texts.set(id, current, block.text, hasTool ? "progress" : "stream");
             lastText = { id, text: block.text };
+            committed.set(id, block.text);
           }
         } else if (message.type === "result") {
+          if (response)
+            for (const id of [...response.pending, ...response.carried])
+              restore(id);
+          for (const id of orphans) restore(id);
           if (lastText) texts.set(lastText.id, current, lastText.text, "reply");
           else if (message.result)
             texts.set(randomUUID(), current, message.result, "reply");
@@ -163,6 +272,10 @@ export async function createClaude(config, emit, fail) {
           });
           current = null;
           lastText = null;
+          orphans = [];
+          committed = new Map();
+          // Blocks the turn never committed never will be.
+          response = null;
           interrupted = false;
         }
       }
