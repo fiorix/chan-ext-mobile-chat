@@ -10,10 +10,10 @@ Conversations, composer drafts, partial answers, and reading position are saved 
 
 ## Install
 
-Install v0.4.0:
+Install v0.5.0:
 
 ```sh
-curl -fsSL https://github.com/fiorix/chan-ext-mobile-chat/releases/download/v0.4.0/install.sh | MOBILE_CHAT_VERSION=v0.4.0 bash
+curl -fsSL https://github.com/fiorix/chan-ext-mobile-chat/releases/download/v0.5.0/install.sh | MOBILE_CHAT_VERSION=v0.5.0 bash
 ```
 
 Or build and install this checkout:

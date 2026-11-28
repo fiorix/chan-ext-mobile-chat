@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-chat-extension"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",

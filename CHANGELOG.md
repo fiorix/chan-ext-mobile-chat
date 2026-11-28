@@ -4,6 +4,12 @@ This file records notable development history and design decisions. Reference do
 
 ## Unreleased
 
+## 2026-11-28
+
+### v0.5.0
+
+Release a usable WhatsApp bridge with operator-controlled sender identities, a view-only activity watcher in the panel and the terminal, and one transcript entry per Claude text block.
+
 ### WhatsApp bridge fixes
 
 Make the pair, enable, bind, allowlist, `/agent`, and reply path work end to end.
