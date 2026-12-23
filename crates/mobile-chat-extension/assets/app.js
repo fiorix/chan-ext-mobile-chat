@@ -1173,6 +1173,7 @@ const ACTIVITY_LABELS = {
   answered: ["answered", "good"],
   cancelled: ["cancelled", "good"],
   nothing_to_cancel: ["nothing to cancel", ""],
+  not_answered: ["not answered: unclear or settled question", "bad"],
   status_replied: ["status replied", "good"],
   queue_dropped: ["dropped: queue full", "bad"],
   failed: ["failed", "bad"],
@@ -2304,6 +2305,7 @@ function telegramExtra(status) {
     "username",
     "bot_id",
     "previous_bot_id",
+    "settings_error",
     "manageable",
     "enrollment_id",
     "token_file",
@@ -2339,6 +2341,14 @@ function telegramContent(status) {
         "muted",
       ),
       ...telegramStore(status),
+    );
+  if (status.settings_error)
+    nodes.push(
+      telegramText(
+        "p",
+        `The bridge cannot use its settings.json, so it refuses commands and saves and sends nothing until you fix it: ${activityText(status.settings_error)}`,
+        "wa-warning",
+      ),
     );
   if (typeof status.previous_bot_id === "number") {
     const box = document.createElement("div");

@@ -548,7 +548,7 @@ test("errors and anything unknown in a status are shown", async () => {
     settings_error: "settings.json\u202e could not be read",
     nested: { why: "disk" },
   });
-  assert.match(panel.text, /settings error: settings\.json\[U\+202E\] could not/);
+  assert.match(panel.text, /until you fix it: settings\.json\[U\+202E\] could not/);
   assert.match(panel.text, /nested: \{"why":"disk"\}/);
   await panel.show(idle("settings_unreadable", { reason: "disk" }));
   assert.match(panel.text, /Telegram: settings_unreadable/);

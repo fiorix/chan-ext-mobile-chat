@@ -458,6 +458,18 @@ function openChat(loaded) {
   return loaded.activityChat("1@g.us");
 }
 
+test("every outcome of the bridge has a label", () => {
+  const activity = readFileSync(
+    new URL("../../crates/whatsapp-bridge/src/activity.rs", import.meta.url),
+    "utf8",
+  );
+  const names = [...activity.matchAll(/\(Outcome::\w+, "(\w+)"\)/g)].map((m) => m[1]);
+  assert.ok(names.includes("not_answered"));
+  const start = source.indexOf("const ACTIVITY_LABELS");
+  const labels = source.slice(start, source.indexOf("};", start));
+  for (const name of names) assert.ok(labels.includes(`\n  ${name}: [`), name);
+});
+
 test("outcomes attach to their message by seq, even when ids repeat", () => {
   const loaded = loadActivity();
   const chat = openChat(loaded);
