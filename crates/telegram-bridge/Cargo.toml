@@ -1,20 +1,26 @@
 [package]
 name = "telegram-bridge"
-description = "Telegram Bot API client and Markdown renderer for the Mobile Chat extension."
+description = "Telegram bot bridge for the Mobile Chat extension."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1"
+bridge-core = { path = "../bridge-core" }
+chrono = "0.4"
+getrandom = "0.3"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 pulldown-cmark = { version = "0.12", default-features = false }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

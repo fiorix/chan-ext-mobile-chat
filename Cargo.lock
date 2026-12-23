@@ -1927,9 +1927,15 @@ dependencies = [
 name = "telegram-bridge"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "bridge-core",
+ "chrono",
+ "getrandom 0.3.4",
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "ureq",
 ]
