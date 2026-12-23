@@ -47,7 +47,7 @@ pub const UNTRUSTED_PREFIX: &str = "[WhatsApp] Untrusted message";
 
 /// For [`answer::Target::Unclear`]. There are no buttons here to tap instead.
 const REPLY_UNCLEAR: &str = "A question is waiting here, so nothing was sent. Reply to the \
-question's last message with /agent <your answer>, or with /agent cancel.";
+question's last message with /agent <your answer> or with /agent cancel, or answer it in Mobile Chat.";
 
 /// How long one lookup in the library's LID mapping may take.
 const LID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -95,6 +95,8 @@ struct Target<'a> {
     jid: &'a str,
     owner: &'a str,
     conversation: &'a str,
+    /// Of the binding as it was when the message came.
+    epoch: u64,
     inbound: &'a Inbound,
     dir: &'a ChatDir,
 }
@@ -605,6 +607,7 @@ impl<S: WaSink + 'static> Router<S> {
             jid,
             owner: &owner,
             conversation: &conversation,
+            epoch: chat.binding_epoch,
             inbound,
             dir,
         };
@@ -676,6 +679,36 @@ impl<S: WaSink + 'static> Router<S> {
         Ok(answer::target(bound, view, &delivered, quoted))
     }
 
+    /// Whether the sender may still act on this binding, for right before the
+    /// agent gets anything. Looking up who sent a message takes seconds, and
+    /// access can be withdrawn meanwhile. Someone without access is not told.
+    async fn still_permits(&self, target: &Target<'_>) -> bool {
+        let inbound = target.inbound;
+        if self.settings_unreadable(inbound).await {
+            return false;
+        }
+        let (recorded, allowed, bound) = {
+            let mut settings = self.settings.lock().await;
+            let document = settings.get();
+            let chat = document.chats.get(target.jid);
+            (
+                chat.is_some_and(|chat| chat.record),
+                command::sender_allowed(document, &inbound.sender),
+                settings.is_bound_to(target.jid, target.owner, target.conversation, target.epoch),
+            )
+        };
+        if !recorded {
+            self.note(inbound, Outcome::Ignored, Some("disabled meanwhile"));
+        } else if !allowed {
+            self.note(inbound, Outcome::SenderDenied, Some("removed meanwhile"));
+        } else if !bound {
+            self.note(inbound, Outcome::Unbound, Some("bound elsewhere meanwhile"));
+            self.reply(inbound, command::REPLY_REBOUND, ReplyKind::Told)
+                .await;
+        }
+        recorded && allowed && bound
+    }
+
     async fn not_answered(&self, target: &Target<'_>, reason: &str) {
         self.note(target.inbound, Outcome::NotAnswered, Some(reason));
         self.reply(target.inbound, reason, ReplyKind::Told).await;
@@ -702,7 +735,7 @@ impl<S: WaSink + 'static> Router<S> {
             question: None,
             cancel: false,
         };
-        if self.settings_unreadable(target.inbound).await {
+        if !self.still_permits(target).await {
             return;
         }
         let sent = self.host.send(target.owner, target.conversation, send);
@@ -752,7 +785,7 @@ impl<S: WaSink + 'static> Router<S> {
             question: Some(question.id.clone()),
             cancel,
         };
-        if self.settings_unreadable(target.inbound).await {
+        if !self.still_permits(target).await {
             return;
         }
         let sent = self.host.send(target.owner, target.conversation, send);
@@ -1054,6 +1087,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
@@ -1203,6 +1237,8 @@ mod tests {
         missing: StdMutex<HashSet<(String, String)>>,
         sends: StdMutex<Vec<(String, String, SendRequest)>>,
         fail_with: StdMutex<Option<String>>,
+        /// Happens while the next lookup of a conversation is under way.
+        meanwhile: StdMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     }
 
     impl FakeHost {
@@ -1246,6 +1282,10 @@ mod tests {
             conversation: &'a str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Resolved> + Send + 'a>> {
             Box::pin(async move {
+                let meanwhile = self.meanwhile.lock().unwrap().take();
+                if let Some(meanwhile) = meanwhile {
+                    meanwhile.await;
+                }
                 let key = (owner.to_string(), conversation.to_string());
                 if self.conversations.lock().unwrap().contains_key(&key) {
                     let view = self
@@ -1737,6 +1777,7 @@ mod tests {
         message.quoted_id.as_mut().unwrap().is_ours = false;
         fixture.router.handle(&message).await.unwrap();
         assert_eq!(last_reply(&fixture), REPLY_UNCLEAR);
+        assert!(REPLY_UNCLEAR.ends_with("or answer it in Mobile Chat."));
         assert!(fixture.host.sends().is_empty());
         let logged = log_lines(&fixture).remove(0);
         assert_eq!(logged.quoted_id.as_deref(), Some("m1"));
@@ -1852,6 +1893,7 @@ mod tests {
             jid: JID,
             owner: OWNER,
             conversation: CONV,
+            epoch: chat.binding_epoch,
             inbound: &message,
             dir: &dir,
         };
@@ -1862,6 +1904,57 @@ mod tests {
         assert!(fixture.host.sends().is_empty());
         let said: Vec<String> = fixture.sink.sent().into_iter().map(|sent| sent.1).collect();
         assert_eq!(said, [command::REPLY_SETTINGS; 2]);
+    }
+
+    #[tokio::test]
+    async fn access_withdrawn_under_a_command_stops_it() {
+        type Change = fn(&mut SettingsStore) -> Result<()>;
+        let changes: [(Change, Outcome, &[&str]); 5] = [
+            (|s| s.set_allow(PHONE, false), Outcome::SenderDenied, &[]),
+            (|s| s.set_record(JID, false), Outcome::Ignored, &[]),
+            (
+                |s| s.clear_binding(JID),
+                Outcome::Unbound,
+                &[command::REPLY_REBOUND],
+            ),
+            (
+                |s| s.set_binding_at(JID, "other", OWNER, None, Vec::new()),
+                Outcome::Unbound,
+                &[command::REPLY_REBOUND],
+            ),
+            // The same conversation, bound anew.
+            (
+                |s| s.set_binding_at(JID, CONV, OWNER, None, Vec::new()),
+                Outcome::Unbound,
+                &[command::REPLY_REBOUND],
+            ),
+        ];
+        for (change, outcome, said) in changes {
+            // An answer, a cancel and a prompt.
+            for (text, ids) in [
+                ("/agent 1", &["q1"][..]),
+                ("/agent cancel", &["q1"]),
+                ("/agent go", &[]),
+            ] {
+                let fixture = bound_fixture(questions(ids));
+                for id in ids {
+                    asked(&fixture, id, &["m1"]).await;
+                }
+                let settings = fixture.settings.clone();
+                let meanwhile = async move { change(&mut *settings.lock().await).unwrap() };
+                *fixture.host.meanwhile.lock().unwrap() = Some(Box::pin(meanwhile));
+                let message = match ids.is_empty() {
+                    true => inbound("1", text),
+                    false => quoting("1", text, "m1"),
+                };
+                fixture.router.handle(&message).await.unwrap();
+                assert!(fixture.host.sends().is_empty(), "{text}: {outcome:?}");
+                assert_eq!(outcomes(&fixture, "1"), [Outcome::Logged, outcome]);
+                let sent: Vec<String> =
+                    fixture.sink.sent().into_iter().map(|sent| sent.1).collect();
+                assert_eq!(sent, said, "{text}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

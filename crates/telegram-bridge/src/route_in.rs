@@ -48,10 +48,11 @@ const REPLY_MEDIA: &str =
     "Attachments are not supported yet, so this one was ignored, caption included. Send text.";
 /// For [`Target::Unclear`]. Not every question has buttons.
 pub(crate) const REPLY_UNCLEAR: &str = "A question is waiting here, so nothing was sent. Reply to the \
-question's last message with your answer or /cancel, or tap one of its buttons if it has any.";
+question's last message with your answer or /cancel, tap one of its buttons if it has any, or answer \
+it in Mobile Chat.";
 pub(crate) const REPLY_UNCLEAR_GROUP: &str = "A question is waiting here, so nothing was sent. Reply \
-to the question's last message with /agent and your answer, or with /agent cancel, or tap one of its \
-buttons if it has any.";
+to the question's last message with /agent and your answer or with /agent cancel, tap one of its \
+buttons if it has any, or answer it in Mobile Chat.";
 pub(crate) const REPLY_NOT_LOGGED: &str = "This message could not be logged, so it was not processed. Check the bridge, then send it again.";
 const REPLY_ENROLLED: &str = "You can now use this bot. Once this chat is bound to a \
 conversation in Mobile Chat, what you write here goes to its agent.";
@@ -70,6 +71,18 @@ struct SlashCommand<'a> {
     name: String,
     target: Option<&'a str>,
     args: &'a str,
+}
+
+impl SlashCommand<'_> {
+    /// Whether both names are ones Telegram allows. A path such as
+    /// `/home/ana@host/x` is not addressed to a bot.
+    fn is_command(&self) -> bool {
+        let valid = |name: &str| {
+            let mut bytes = name.bytes();
+            !name.is_empty() && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        };
+        valid(&self.name) && self.target.is_none_or(valid)
+    }
 }
 
 fn slash_command(text: &str) -> Option<SlashCommand<'_>> {
@@ -91,6 +104,9 @@ fn slash_command(text: &str) -> Option<SlashCommand<'_>> {
 enum Request {
     Run(Command),
     Help,
+    /// A slash and something this bot does not know, such as a path. An answer
+    /// if it replies to a question, and otherwise a reason to explain.
+    Unknown(String),
     /// Not for this bot, or ordinary group talk.
     Nothing,
 }
@@ -258,16 +274,19 @@ impl Router {
                 .await;
             return Ok(());
         }
+        let inbound = Inbound {
+            message,
+            from,
+            dir: &dir,
+        };
         match request {
-            Request::Run(command) => {
-                let inbound = Inbound {
-                    message,
-                    from,
-                    dir: &dir,
-                };
-                self.run(&inbound, command).await;
+            Request::Run(command) => self.run(&inbound, command, false).await,
+            Request::Unknown(text) if message.is_reply => {
+                self.run(&inbound, Command::Text { text }, true).await;
             }
-            Request::Help => self.auto_reply(message, "help", REPLY_HELP).await,
+            Request::Help | Request::Unknown(_) => {
+                self.auto_reply(message, "help", REPLY_HELP).await;
+            }
             Request::Nothing => {}
         }
         Ok(())
@@ -323,7 +342,10 @@ impl Router {
             };
         };
         if !self.is_for_me(&slash) {
-            return Request::Nothing;
+            return match private && !slash.is_command() {
+                true => Request::Unknown(text.trim().to_string()),
+                false => Request::Nothing,
+            };
         }
         match (slash.name.as_str(), private) {
             ("agent", _) => match command::parse(&format!("/agent {}", slash.args)) {
@@ -332,7 +354,8 @@ impl Router {
             },
             ("status", true) => Request::Run(Command::Status),
             ("cancel", true) => Request::Run(Command::Cancel),
-            (_, true) => Request::Help,
+            ("start", true) => Request::Help,
+            (_, true) => Request::Unknown(text.trim().to_string()),
             (_, false) => Request::Nothing,
         }
     }
@@ -350,7 +373,9 @@ impl Router {
         opened.map(drop)
     }
 
-    async fn run(&self, inbound: &Inbound<'_>, command: Command) {
+    /// Carry out a command. Text that `looks_like_command` is only ever an
+    /// answer, never a prompt.
+    async fn run(&self, inbound: &Inbound<'_>, command: Command, looks_like_command: bool) {
         let (message, chat_id) = (inbound.message, inbound.message.chat.id);
         let Some(binding) = self.shared.binding(chat_id).await else {
             return self.refuse(message, REPLY_UNBOUND).await;
@@ -384,6 +409,11 @@ impl Router {
                     view.title, view.phase, view.queue_depth, view.pending_questions
                 ))
                 .await;
+            }
+            // Said every time: it was a reply, and may have been meant as an
+            // answer.
+            (_, Target::Unclear | Target::NoQuestion) if looks_like_command => {
+                return say(REPLY_HELP).await;
             }
             (_, Target::Settled) => return say(REPLY_SETTLED).await,
             (_, Target::EarlierPart) => return say(REPLY_EARLIER_PART).await,

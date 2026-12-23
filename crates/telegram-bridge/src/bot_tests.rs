@@ -527,11 +527,13 @@ async fn several_questions_need_a_reply_to_one() {
     for text in ["1", "yes", "/cancel", "/agent cancel"] {
         rig.ana_says(text).await;
         assert_eq!(rig.replies().pop().unwrap(), crate::route_in::REPLY_UNCLEAR);
+        assert!(rig.last_reply().contains("or answer it in Mobile Chat"));
     }
     for text in ["/agent 1", "/agent cancel"] {
         rig.says(group(), ANA, text).await;
         let said = rig.replies().pop().unwrap();
         assert_eq!(said, crate::route_in::REPLY_UNCLEAR_GROUP);
+        assert!(rig.last_reply().contains("or answer it in Mobile Chat"));
     }
     // A reply to something else does not choose one either.
     rig.replies_to(dm(ANA), 1, "1").await;
@@ -662,18 +664,18 @@ async fn a_number_that_is_another_options_text_is_asked_about() {
 async fn a_lost_reply_is_tried_again() {
     let rig = Rig::with_ana().await;
     rig.fake.fail("sendMessage", 502, "Bad Gateway", json!({}));
-    let limit = json!({ "retry_after": 1 });
+    let limit = json!({ "retry_after": 3 });
     rig.fake
         .fail("sendMessage", 429, "Too Many Requests", limit);
     let start = Instant::now();
     rig.ana_says("/cancel").await;
-    assert!(start.elapsed() < Duration::from_secs(1), "others go on");
+    assert!(start.elapsed() < Duration::from_secs(3), "others go on");
     // Another reply meanwhile waits for the limit too.
     until("the limit", || rig.fake.calls("sendMessage").len() == 2).await;
     rig.ana_says("/status").await;
     assert_eq!(rig.fake.calls("sendMessage").len(), 2);
     until("both replies", || rig.fake.calls("sendMessage").len() == 4).await;
-    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(start.elapsed() >= Duration::from_secs(3));
     let mut said = rig.replies().split_off(2);
     said.sort();
     assert!(said[0].starts_with("Fix the build"));
@@ -816,10 +818,67 @@ async fn slash_commands_in_private() {
     assert_eq!(rig.replies().len(), 2, "for another bot");
     rig.ana_says("/deploy now").await;
     rig.ana_says("/etc/hosts").await;
+    rig.ana_says("/home/ana@host/x").await;
     assert_eq!(rig.replies().len(), 3, "help, once");
     assert!(rig.sent().is_empty());
     rig.ana_says("/agent@BridgeBot do it").await;
     assert_eq!(rig.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_path_in_reply_to_a_question_is_the_answer() {
+    for path in ["/etc/nginx/nginx.conf", "/home/ana@host/x", "/deploy now"] {
+        let rig = Rig::with_ana().await;
+        rig.ana_answers(question("q1", &["None"]), path).await;
+        let sent = rig.sent().pop().unwrap();
+        assert_eq!(sent.question.as_deref(), Some("q1"));
+        assert!(!sent.cancel && sent.body.ends_with(&format!("\n\n{path}")));
+        assert!(rig.last_reply().contains(path), "{}", rig.last_reply());
+    }
+}
+
+#[tokio::test]
+async fn commands_in_reply_to_a_question_keep_their_meaning() {
+    let rig = Rig::with_ana().await;
+    let ids = rig.ask_ana(vec![question("q1", &["None"])]).await;
+    let before = rig.replies().len();
+    for text in ["/status@otherbot", "/deploy@otherbot now"] {
+        rig.replies_to(dm(ANA), ids[0], text).await;
+    }
+    assert_eq!(rig.replies().len(), before, "for another bot");
+    rig.replies_to(dm(ANA), ids[0], "/status").await;
+    assert!(rig.last_reply().contains("Phase: "));
+    rig.replies_to(dm(ANA), ids[0], "/start").await;
+    assert!(rig.last_reply().starts_with("Send a message to prompt"));
+    assert!(rig.sent().is_empty());
+    rig.replies_to(dm(ANA), ids[0], "/agent /etc/hosts").await;
+    let ids = rig.ask_ana(vec![question("q2", &["None"])]).await;
+    rig.replies_to(dm(ANA), ids[0], "/cancel").await;
+    let sent = rig.sent();
+    assert!(sent[0].body.ends_with("\n\n/etc/hosts") && !sent[0].cancel);
+    assert!(sent[1].cancel && sent[1].question.as_deref() == Some("q2"));
+}
+
+#[tokio::test]
+async fn an_unknown_command_in_a_reply_always_gets_help() {
+    let rig = Rig::with_ana().await;
+    // With nothing asked, and then with a question that is not what it is about.
+    for waiting in [false, true] {
+        if waiting {
+            rig.ask_ana(vec![question("q1", &["None"])]).await;
+        }
+        let before = rig.replies().len();
+        for _ in 0..2 {
+            rig.replies_to(dm(ANA), 9_999, "/etc/hosts").await;
+        }
+        let elsewhere = json!({ "text": "/etc/hosts", "external_reply": {} });
+        let update = rig.message(dm(ANA), user(ANA), elsewhere);
+        rig.deliver(update).await;
+        let help = rig.replies().split_off(before);
+        assert_eq!(help.len(), 3);
+        assert!(help.iter().all(|text| text.starts_with("Send a message")));
+    }
+    assert!(rig.sent().is_empty(), "never a prompt");
 }
 
 #[tokio::test]
@@ -833,6 +892,7 @@ async fn groups_take_only_agent_commands_from_allowed_users() {
         "please /agent do it",
         "/agents do it",
         "/agent@otherbot do it",
+        "/agent@otherbot, do it",
     ] {
         rig.says(group(), ANA, text).await;
     }
@@ -1459,6 +1519,29 @@ async fn a_group_is_followed_when_it_becomes_a_supergroup() {
         rig.says(group(), ANA, "/agent do it").await;
         assert_eq!(rig.sent().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_question_from_before_a_migration_is_asked_again() {
+    let rig = Rig::with_ana().await;
+    rig.bot.unbind_chat(ANA).await.unwrap();
+    rig.bot.set_chat_enabled(OLD_GROUP, true).await.unwrap();
+    rig.bot.bind_chat(OLD_GROUP, OWNER, CONV).await.unwrap();
+    let entries = vec![entry("m1", "reply", "old news"), question("q1", &["Local"])];
+    rig.host.set(CONV, entries);
+    let old = rig.asked(OLD_GROUP, "q1").await;
+    let before = rig.fake.calls("sendMessage").len();
+    let (chat, extra) = migrations()[1].clone();
+    rig.deliver(rig.message(chat, user(EVE), extra)).await;
+    let new = rig.asked(GROUP, "q1").await;
+    assert_ne!(old, new);
+    let calls = rig.fake.calls("sendMessage").split_off(before);
+    assert_eq!(calls.len(), 1, "nothing else is repeated: {calls:?}");
+    assert_eq!(calls[0]["chat_id"], GROUP);
+    rig.replies_to(group(), new[0], "/agent 1").await;
+    let sent = rig.sent().pop().unwrap();
+    assert_eq!(sent.question.as_deref(), Some("q1"));
+    assert_eq!(sent.body, "Local");
 }
 
 /// `OLD_GROUP`, bound by someone else.

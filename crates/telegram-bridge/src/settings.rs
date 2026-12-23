@@ -149,7 +149,8 @@ impl Settings {
 
     /// Move a group's settings to the supergroup it became. An entry already
     /// at the new id wins, and the old one, a chat that no longer exists, is
-    /// closed. Returns whether anything changed.
+    /// closed. The questions asked before are asked again, since only messages
+    /// of the new chat can be replied to. Returns whether anything changed.
     pub fn migrate_chat(&mut self, old: i64, new: i64) -> bool {
         // Only groups migrate, and only a private chat has a positive id.
         if old >= 0 || new >= 0 || old == new {
@@ -163,6 +164,7 @@ impl Settings {
         };
         // A chat directory names the id it belongs to.
         chat.dir = None;
+        chat.questions_out_of_reach();
         self.chats.insert(new.to_string(), chat);
         true
     }
@@ -191,6 +193,7 @@ fn unbind(chat: &mut ChatSettings) {
         record: chat.record,
         binding_epoch: chat.binding_epoch.wrapping_add(1),
         questions: std::mem::take(&mut chat.questions),
+        ignore_log: chat.ignore_log,
         ..ChatSettings::default()
     };
 }
@@ -297,6 +300,7 @@ mod tests {
         assert_eq!(moved.conversation.as_deref(), Some("c"));
         assert_eq!(moved.last_forwarded_entry.as_deref(), Some("e1"));
         assert_eq!(moved.dir, None);
+        assert!(moved.resend_questions && moved.questions.is_empty());
 
         let mut other = bound();
         other.conversation = Some("other".into());

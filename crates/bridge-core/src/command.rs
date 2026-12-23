@@ -35,6 +35,10 @@ pub const REPLY_STALE: &str =
 /// Auto-reply for a command stamped ahead of this host's clock (debounced).
 pub const REPLY_FUTURE: &str = "That command's timestamp is ahead of this computer's clock, so it was ignored. Check the clock and send it again.";
 
+/// Reply when the chat was unbound or bound elsewhere while a command was
+/// being handled.
+pub const REPLY_REBOUND: &str = "This chat's binding changed just now, so nothing was sent. Send this again if you still want it.";
+
 /// Reply while the settings file cannot be read: it may hold a revocation that
 /// is not in force. Not debounced, since silence would read as success.
 pub const REPLY_SETTINGS: &str = "The bridge cannot read its settings file, so nothing was sent. \

@@ -8,8 +8,8 @@
 use whatsapp_rust::{Jid, Server};
 
 pub use bridge_core::command::{
-    AutoReplyGate, COMMAND_FUTURE_SKEW_SECS, Command, REPLY_FUTURE, REPLY_NO_AGENT, REPLY_SETTINGS,
-    REPLY_STALE, REPLY_UNBOUND, answer_option, command_refusal, parse,
+    AutoReplyGate, COMMAND_FUTURE_SKEW_SECS, Command, REPLY_FUTURE, REPLY_NO_AGENT, REPLY_REBOUND,
+    REPLY_SETTINGS, REPLY_STALE, REPLY_UNBOUND, answer_option, command_refusal, parse,
 };
 
 use crate::settings::Settings;
@@ -143,6 +143,7 @@ mod tests {
             chats: Default::default(),
             allow: vec![phone.to_string()],
             lids: Default::default(),
+            account: None,
         }
     }
 

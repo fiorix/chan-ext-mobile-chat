@@ -162,6 +162,31 @@ pub struct ChatSettings {
     /// names its conversation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<DeliveredQuestion>,
+    /// Send the questions that still wait for an answer again, though the
+    /// watermark has passed them. The next forwarding pass takes them up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resend_questions: bool,
+    /// The log holds messages that cannot be replied to any more, so it does
+    /// not say what was asked here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_log: bool,
+}
+
+impl ChatSettings {
+    /// What was sent here is out of reach for its readers now: the chat got a
+    /// new id, or another account writes to it. Forget what was asked, and ask
+    /// again what still waits. Nothing else is repeated.
+    pub fn questions_out_of_reach(&mut self) {
+        let asked = std::mem::take(&mut self.questions);
+        self.forward_pending
+            .retain(|pending| !asked.iter().any(|question| question.entry == pending.id));
+        self.ignore_log = true;
+        if self.conversation.is_some() {
+            self.resend_questions = true;
+            // A forwarder that started before must not finish on this.
+            self.binding_epoch = self.binding_epoch.wrapping_add(1);
+        }
+    }
 }
 
 /// A transport's `settings.json`: per-chat settings the core works on, plus
@@ -439,6 +464,7 @@ impl<D: SettingsDoc> SettingsStore<D> {
             chat.forward_open = open;
             chat.forward_pending.clear();
             chat.forward_primed = true;
+            chat.resend_questions = false;
             chat.binding_epoch = chat.binding_epoch.wrapping_add(1);
             true
         })
@@ -457,6 +483,7 @@ impl<D: SettingsDoc> SettingsStore<D> {
             chat.forward_open.clear();
             chat.forward_pending.clear();
             chat.forward_primed = false;
+            chat.resend_questions = false;
             chat.binding_epoch = chat.binding_epoch.wrapping_add(1);
             true
         })
@@ -565,6 +592,8 @@ impl<D: SettingsDoc> SettingsStore<D> {
             chat.forward_open = cursor.open.clone();
             chat.forward_pending = cursor.pending.clone();
             chat.forward_primed = true;
+            // It was set with a new epoch, so this pass has seen it.
+            chat.resend_questions = false;
             true
         })?;
         Ok(true)
@@ -589,7 +618,9 @@ impl<D: SettingsDoc> SettingsStore<D> {
                 self.unreadable = None;
                 return;
             }
-            Ok(Some(mtime)) if self.mtime == Some(mtime) => {
+            // With changes left to save it is read again even so: it may have
+            // been put back with the time it had before it broke.
+            Ok(Some(mtime)) if self.mtime == Some(mtime) && self.unsaved.is_empty() => {
                 self.unreadable = None;
                 return;
             }
@@ -775,6 +806,24 @@ mod tests {
         for chat in [store.chat(JID).unwrap(), on_disk(&dir).chats[JID].clone()] {
             assert!(!chat.record && chat.conversation.is_none());
         }
+        assert!(store.unsaved.is_empty());
+    }
+
+    #[test]
+    fn a_withdrawal_is_saved_when_the_file_is_put_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        store.set_record(JID, true).unwrap();
+        let good = fs::read(path(&dir)).unwrap();
+        let mtime = fs::metadata(path(&dir)).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        fs::write(path(&dir), "{").unwrap();
+        assert!(store.set_record(JID, false).is_err());
+        fs::write(path(&dir), good).unwrap();
+        let file = fs::File::options().write(true).open(path(&dir)).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert!(!store.chat(JID).unwrap().record);
+        assert!(!on_disk(&dir).chats[JID].record, "a restart keeps it");
         assert!(store.unsaved.is_empty());
     }
 

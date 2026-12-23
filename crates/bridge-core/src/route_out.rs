@@ -219,7 +219,7 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
     /// entry, so a failed send retries from that entry and no earlier one. A
     /// call for a conversation the chat is no longer bound to does nothing.
     pub async fn forward_once(&self, jid: &str, owner: &str, conversation: &str) -> Result<usize> {
-        let (epoch, mut cursor, primed) = {
+        let (epoch, mut cursor, primed, resend) = {
             let mut settings = self.settings.lock().await;
             let Some(epoch) = settings.bound_epoch(jid, owner, conversation) else {
                 return Ok(0);
@@ -230,7 +230,7 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 open: chat.forward_open,
                 pending: chat.forward_pending,
             };
-            (epoch, cursor, chat.forward_primed)
+            (epoch, cursor, chat.forward_primed, chat.resend_questions)
         };
         let binding = Binding {
             jid,
@@ -274,6 +274,21 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 }
             },
         };
+
+        if resend {
+            for entry in &assistant[..start] {
+                let queued = cursor.open.iter().any(|item| item.id == entry.id);
+                if question_prompt(entry).is_some() && !queued {
+                    cursor.open.push(ForwardOpen {
+                        id: entry.id.clone(),
+                        sent: None,
+                    });
+                }
+            }
+            if !self.save_cursor(binding, &cursor).await? {
+                return Ok(0);
+            }
+        }
 
         let mut forwarded = 0;
         for entry in &assistant[..start] {
@@ -2703,6 +2718,48 @@ mod tests {
         let chat = fixture.settings.lock().await.chat(JID).unwrap();
         let mark = chat.last_forwarded_entry;
         assert_eq!(mark.as_deref(), Some("q2"), "the settled one is passed");
+    }
+
+    #[tokio::test]
+    async fn questions_out_of_reach_are_sent_again_and_nothing_else() {
+        let fixture = fixture(true);
+        let long = "word ".repeat(1200);
+        fixture.host.bind(view(vec![
+            question("q0", "Settled?", &["Yes"]),
+            entry("m1", "reply", "old"),
+            question("q1", "Now?", &["Yes"]),
+            entry("m2", "reply", "old too"),
+            question("q2", &long, &["Yes"]),
+        ]));
+        // The last one went out in part.
+        fixture.sink.fail_after(Some(5));
+        let forwarder = fixture.forwarder();
+        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
+        fixture.sink.fail_after(None);
+        settle(&fixture, "q0");
+        let mut settings = fixture.settings.lock().await;
+        let epoch = settings.bound_epoch(JID, OWNER, CONV).unwrap();
+        let moved = settings.update(|doc| {
+            doc.chats.get_mut(JID).unwrap().questions_out_of_reach();
+            true
+        });
+        moved.unwrap();
+        assert!(!settings.is_bound_to(JID, OWNER, CONV, epoch));
+        assert!(settings.chat(JID).unwrap().questions.is_empty());
+        drop(settings);
+
+        let before = fixture.sink.bodies().len();
+        for _ in 0..3 {
+            forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+        }
+        let again = fixture.sink.bodies().split_off(before);
+        assert_eq!(again.len(), 3, "{again:?}");
+        assert_eq!(again[0], "Now?");
+        assert!(again[1].ends_with("(1/2)") && again[2].ends_with("(2/2)"));
+        let chat = fixture.settings.lock().await.chat(JID).unwrap();
+        assert!(!chat.resend_questions && chat.forward_open.is_empty());
+        assert!(chat.questions.iter().all(|known| known.is_complete()));
+        assert_eq!(chat.questions.len(), 2);
     }
 
     fn settle(fixture: &Fixture, id: &str) {

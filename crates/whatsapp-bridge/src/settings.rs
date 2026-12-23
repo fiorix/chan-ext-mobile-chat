@@ -33,6 +33,9 @@ pub struct Settings {
     pub chats: BTreeMap<String, ChatSettings>,
     pub allow: Vec<String>,
     pub lids: BTreeMap<String, String>,
+    /// The linked account by phone jid, once one was seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl SettingsDoc for Settings {
@@ -89,6 +92,36 @@ pub trait SenderSettings {
     /// from any other number. Only the authenticated control socket reaches
     /// this. No rewrite when nothing changes.
     fn trust_sender(&mut self, phone: &str, lid: &str) -> Result<()>;
+}
+
+/// Which account is linked, on [`SettingsStore`].
+pub trait AccountSettings {
+    /// Note the linked account's phone jid, without a device. If another one
+    /// was linked before, nobody can reply to what that one sent, so questions
+    /// still waiting are asked again. Returns whether that is so. An account
+    /// that was never noted may be the same one, and changes nothing.
+    fn note_account(&mut self, jid: &str) -> Result<bool>;
+}
+
+impl AccountSettings for SettingsStore {
+    fn note_account(&mut self, jid: &str) -> Result<bool> {
+        let known = self.get().account.clone();
+        let changed = known.is_some_and(|known| known != jid);
+        let jid = jid.to_string();
+        // It holds even if it cannot be saved: the account is what it is.
+        self.update_regardless(move |settings| {
+            if settings.account.as_ref() == Some(&jid) {
+                return false;
+            }
+            if settings.account.replace(jid.clone()).is_some() {
+                for chat in settings.chats.values_mut() {
+                    chat.questions_out_of_reach();
+                }
+            }
+            true
+        })?;
+        Ok(changed)
+    }
 }
 
 impl SenderSettings for SettingsStore {
@@ -254,6 +287,36 @@ mod tests {
         store.ensure_writable().unwrap();
         let mut reopened = SettingsStore::new(path(&dir)).unwrap();
         assert!(reopened.get().allow.is_empty());
+    }
+
+    #[test]
+    fn only_another_account_puts_questions_out_of_reach() {
+        const CHAT: &str = "5511@s.whatsapp.net";
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            path(&dir),
+            r#"{"version":1,"chats":{"5511@s.whatsapp.net":{"record":true,
+                "owner":"o","conversation":"c","last_forwarded_entry":"e1"}}}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        store
+            .note_question(CHAT, "o", "c", "q1", "m1", true)
+            .unwrap();
+        // The first after an upgrade, a reconnect, and pairing it again.
+        for _ in 0..3 {
+            assert!(!store.note_account("1555@s.whatsapp.net").unwrap());
+            store = SettingsStore::new(path(&dir)).unwrap();
+            let chat = store.chat(CHAT).unwrap();
+            assert_eq!(chat.questions.len(), 1);
+            assert!(!chat.resend_questions && !chat.ignore_log);
+        }
+        assert!(store.note_account("1666@s.whatsapp.net").unwrap());
+        assert!(!store.note_account("1666@s.whatsapp.net").unwrap());
+        let chat = SettingsStore::new(path(&dir)).unwrap().chat(CHAT).unwrap();
+        assert!(chat.questions.is_empty());
+        assert!(chat.resend_questions && chat.ignore_log);
+        assert_eq!(chat.last_forwarded_entry.as_deref(), Some("e1"));
     }
 
     #[test]

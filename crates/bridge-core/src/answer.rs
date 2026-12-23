@@ -106,7 +106,11 @@ pub fn delivered<T: Transport>(
     view: &ConversationView,
     quoted: Option<&str>,
 ) -> Result<Vec<DeliveredQuestion>> {
-    let mut known = settings.chat(bound.chat).unwrap_or_default().questions;
+    let chat = settings.chat(bound.chat).unwrap_or_default();
+    let mut known = chat.questions;
+    if chat.ignore_log {
+        return Ok(known);
+    }
     let position = |known: &[DeliveredQuestion], entry: &str| {
         known
             .iter()
@@ -532,6 +536,24 @@ mod tests {
         let known = fixture.known(Some("m1"));
         assert_eq!(known[0].messages, ["m3", "m1", "m2"]);
         assert_eq!(known[0].last, ["m3", "m2"]);
+    }
+
+    #[test]
+    fn a_log_of_messages_out_of_reach_does_not_count() {
+        let mut fixture = Fixture::new(1 << 20);
+        fixture.log("m1", ending);
+        assert!(fixture.known(None)[0].is_complete());
+        let forget = |doc: &mut crate::testing::Settings| {
+            doc.chats.get_mut("chat").unwrap().questions_out_of_reach();
+            true
+        };
+        fixture.settings.update(forget).unwrap();
+        assert!(fixture.known(Some("m1")).is_empty());
+        let noted = fixture
+            .settings
+            .note_question("chat", "o", "c", "q1", "m2", true);
+        noted.unwrap();
+        assert_eq!(fixture.known(None)[0].messages, ["m2"]);
     }
 
     #[test]

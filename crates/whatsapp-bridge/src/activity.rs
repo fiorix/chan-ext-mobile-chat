@@ -69,6 +69,8 @@ pub enum Outcome {
     Stale,
     FutureDated,
     Duplicate,
+    /// Not bound to a conversation, or bound to another one by the time the
+    /// command was about to run.
     Unbound,
     NoAgent,
     Dispatched,

@@ -189,6 +189,8 @@ pub struct Message {
     /// of this chat. What is written in a forum topic without replying to
     /// anything names the topic's first message.
     pub reply_to: Option<i64>,
+    /// Whether it replies to anything, wherever that is.
+    pub is_reply: bool,
     pub thread_id: Option<i64>,
     /// Whether it carries content other than `text` and `caption`.
     pub has_media: bool,
@@ -301,6 +303,7 @@ impl TryFrom<Value> for Message {
         // something else there, so it must not be taken for one from here.
         let replies_elsewhere =
             value.get("external_reply").is_some() || value.get("reply_to_story").is_some();
+        let is_reply = replies_elsewhere || value.get("reply_to_message").is_some();
         let raw: Raw = serde_json::from_value(value)?;
         let reply_to = raw
             .reply_to_message
@@ -314,6 +317,7 @@ impl TryFrom<Value> for Message {
             text: raw.text,
             caption: raw.caption,
             reply_to,
+            is_reply,
             thread_id: raw.message_thread_id,
             has_media: media.is_some(),
             media,

@@ -33,7 +33,7 @@ use whatsapp_bridge::discovery::ChatRegistry;
 use whatsapp_bridge::inbound::InboundGate;
 use whatsapp_bridge::pairing::{Effect, Pairing, Phase as PairPhase, Snapshot};
 use whatsapp_bridge::route_in::Router;
-use whatsapp_bridge::settings::{SenderSettings, SettingsStore};
+use whatsapp_bridge::settings::{AccountSettings, SenderSettings, SettingsStore};
 use whatsapp_bridge::transport::{ChatMeta, ChatStore, ForwarderSet, primed_cursor_with_questions};
 #[cfg(unix)]
 use whatsapp_bridge::watch::WatchServer;
@@ -213,8 +213,8 @@ async fn drive_connection(
     gate: Arc<InboundGate>,
     client_tx: watch::Sender<Option<Arc<Client>>>,
     mut stop: watch::Receiver<bool>,
-    session_ended: Arc<AtomicBool>,
     watching: Watching,
+    accounts: Accounts,
 ) -> Result<()> {
     let session_db = root.join("session.db");
     loop {
@@ -222,6 +222,7 @@ async fn drive_connection(
         let connection = client::connect(&session_db, conn_tx, gate.clone()).await?;
         if let Some(account) = connection.account() {
             pairing.restore(&account);
+            accounts.linked(&account.jid).await;
         }
         let _ = client_tx.send(Some(connection.client()));
 
@@ -238,6 +239,12 @@ async fn drive_connection(
                     let Some(event) = event else { break };
                     watching.activity.connection(&event);
                     let effect = pairing.apply(&event);
+                    // Before the client is usable, so before anything is sent.
+                    if matches!(event, ConnEvent::PairSuccess { .. } | ConnEvent::Connected)
+                        && let Some(account) = connection.account()
+                    {
+                        accounts.linked(&account.jid).await;
+                    }
                     if event == ConnEvent::Connected {
                         if let Some(account) = connection.account() {
                             pairing.set_account(&account);
@@ -271,7 +278,7 @@ async fn drive_connection(
         }
 
         if pairing.snapshot().phase == PairPhase::LoggedOut {
-            session_ended.store(true, Ordering::SeqCst);
+            accounts.session_ended.store(true, Ordering::SeqCst);
         }
         if halted || pairing.snapshot().phase == PairPhase::Error {
             // Persistent errors (ban, outdated client, pair failure) need a
@@ -282,6 +289,29 @@ async fn drive_connection(
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
                 () = tokio::time::sleep(RECONNECT_BACKOFF) => {}
+            }
+        }
+    }
+}
+
+/// Where the connection driver notes which account is linked, and when its
+/// session is over.
+#[derive(Clone)]
+struct Accounts {
+    session_ended: Arc<AtomicBool>,
+    settings: Arc<Mutex<SettingsStore>>,
+    forwarders_wake: Arc<Notify>,
+}
+
+impl Accounts {
+    async fn linked(&self, jid: &str) {
+        match self.settings.lock().await.note_account(jid) {
+            Ok(true) => self.forwarders_wake.notify_one(),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!(
+                    "mobile-chat: whatsapp could not save which account is linked: {error:#}"
+                );
             }
         }
     }
@@ -587,19 +617,16 @@ impl Whatsapp {
             let root = inner.root.clone();
             let gate = inner.gate.clone();
             let client_tx = inner.client_tx.clone();
-            let session_ended = inner.session_ended.clone();
             let watching = inner.watching.clone();
+            let accounts = Accounts {
+                session_ended: inner.session_ended.clone(),
+                settings: inner.settings.clone(),
+                forwarders_wake: inner.forwarders_wake.clone(),
+            };
             async move {
-                if let Err(error) = drive_connection(
-                    root,
-                    pairing,
-                    gate,
-                    client_tx,
-                    stop_rx,
-                    session_ended,
-                    watching,
-                )
-                .await
+                if let Err(error) =
+                    drive_connection(root, pairing, gate, client_tx, stop_rx, watching, accounts)
+                        .await
                 {
                     eprintln!("mobile-chat: whatsapp connection: {error:#}");
                 }
@@ -941,6 +968,24 @@ mod tests {
             fixture.state.telegram.get().unwrap().status()["state"],
             "disabled"
         );
+    }
+
+    #[tokio::test]
+    async fn linking_another_account_wakes_the_forwarders() {
+        let (whatsapp, _root) = whatsapp_only().await;
+        let inner = whatsapp.inner().unwrap();
+        let accounts = Accounts {
+            session_ended: inner.session_ended.clone(),
+            settings: inner.settings.clone(),
+            forwarders_wake: inner.forwarders_wake.clone(),
+        };
+        let mut woken = Vec::new();
+        for account in ["1555", "1555", "1666"] {
+            accounts.linked(&format!("{account}@s.whatsapp.net")).await;
+            let wake = tokio::time::timeout(Duration::ZERO, inner.forwarders_wake.notified());
+            woken.push(wake.await.is_ok());
+        }
+        assert_eq!(woken, [false, false, true]);
     }
 
     #[test]
