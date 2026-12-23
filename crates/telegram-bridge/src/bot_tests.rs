@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::testing::*;
+use bridge_core::answer;
 use bridge_core::command::{REPLY_FUTURE, REPLY_NO_AGENT, REPLY_STALE, REPLY_UNBOUND};
-use bridge_core::host::{EntryView, SendRequest};
+use bridge_core::host::{ConversationView, EntryView, SendRequest};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::time::Instant;
 
@@ -148,6 +150,35 @@ impl Rig {
             .collect()
     }
 
+    /// Wait until a chat was fully sent a question; returns its message ids.
+    async fn asked(&self, chat: i64, entry: &str) -> Vec<i64> {
+        let shared = self.bot.shared().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let chat = shared.settings.lock().await.chat(&chat.to_string());
+            let mut questions = chat.unwrap().questions.into_iter();
+            if let Some(known) =
+                questions.find(|known| known.entry == entry && known.complete_at.is_some())
+            {
+                let number = |key: &String| key.rsplit(':').next().unwrap().parse().unwrap();
+                return known.messages.iter().map(number).collect();
+            }
+            assert!(Instant::now() < deadline, "{entry} was not delivered");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn ask_ana(&self, entries: Vec<EntryView>) -> Vec<i64> {
+        let entry = entries.last().unwrap().id.clone();
+        self.host.set(CONV, entries);
+        self.asked(ANA, &entry).await
+    }
+
+    async fn replies_to(&self, chat: Value, message_id: i64, text: &str) {
+        let extra = json!({ "text": text, "reply_to_message": { "message_id": message_id } });
+        self.deliver(self.message(chat, user(ANA), extra)).await;
+    }
+
     /// Have the agent ask, and return the buttons as they were sent.
     async fn ask(&self, entries: Vec<EntryView>) -> Vec<String> {
         let before = self.fake.calls("sendMessage").len();
@@ -190,7 +221,9 @@ impl Rig {
     async fn log(&self, chat: i64) -> String {
         let shared = self.bot.shared().unwrap();
         let settings = shared.settings.lock().await.chat(&chat.to_string());
-        let dir = settings.unwrap().dir.unwrap();
+        let Some(dir) = settings.unwrap().dir else {
+            return String::new();
+        };
         let path = self.dir.path().join("chats").join(dir).join("log.jsonl");
         std::fs::read_to_string(path).unwrap_or_default()
     }
@@ -219,7 +252,6 @@ async fn a_code_enrolls_one_person_once() {
     let rig = Rig::new().await;
     let code = rig.code().await;
     rig.ana_says("/start nonsense").await;
-    rig.ana_says(&format!("start {code}")).await;
     assert!(rig.replies().is_empty(), "wrong codes get no reply");
     assert_eq!(rig.chats_on_disk(), 0);
 
@@ -294,6 +326,71 @@ async fn a_code_is_only_good_from_a_person_in_a_private_chat() {
 }
 
 #[tokio::test]
+async fn a_code_that_turns_up_elsewhere_is_spent_and_not_kept() {
+    let rig = Rig::with_group().await;
+    for (field, before) in [
+        ("text", "https://t.me/BridgeBot?start="),
+        ("text", "/start@otherbot "),
+        ("text", "/agent use "),
+        ("caption", "look: "),
+    ] {
+        for (chat, id) in [(dm(ANA), ANA), (group(), GROUP)] {
+            let code = rig.code().await;
+            let mut update = rig.message(chat, user(ANA), json!({}));
+            update["message"][field] = format!("{before}{code} thanks").into();
+            update["message"]["photo"] = match field {
+                "caption" => json!([]),
+                _ => json!(null),
+            };
+            rig.deliver(update).await;
+            assert!(!rig.log(id).await.contains(&code), "{before}");
+            assert!(!rig.bot.cancel_enrollment().await.unwrap(), "{before}");
+        }
+    }
+    // Also without a sender, or in a chat that is none of ours.
+    let code = rig.code().await;
+    rig.deliver(json!({ "update_id": rig.id(), "message": {
+        "message_id": 1, "date": NOW, "chat": { "id": -9, "type": "group" }, "text": code,
+    }}))
+    .await;
+    assert!(!rig.bot.cancel_enrollment().await.unwrap());
+    assert!(rig.sent().is_empty());
+    assert_eq!(rig.user_ids().await, [ANA]);
+}
+
+#[tokio::test]
+async fn groups_with_an_allowed_user_are_listed_first() {
+    let rig = Rig::with_ana().await;
+    let other = |id: i64| json!({ "id": id, "type": "group", "title": "Ops" });
+    rig.says(other(-5), ANA, "hi").await;
+    rig.clock.advance(5);
+    rig.says(other(-6), EVE, "hi").await;
+    let forwarded = json!({ "text": "x", "forward_origin": { "type": "user" } });
+    rig.deliver(rig.message(other(-6), user(ANA), forwarded))
+        .await;
+    let listed = async || {
+        let chats = rig.bot.chats().await.unwrap().into_iter();
+        let speaker = |chat: ChatInfo| (chat.id, chat.allowed_speaker.map(|user| user.id));
+        chats.map(speaker).collect::<Vec<_>>()
+    };
+    let found = listed().await;
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[2], (-6, None), "though it is the latest");
+    assert!(found.contains(&(-5, Some(ANA))));
+    let changes = rig.bot.changes().unwrap();
+    rig.says(other(-6), ANA, "hi").await;
+    assert!(changes.has_changed().unwrap());
+    assert!(listed().await.contains(&(-6, Some(ANA))));
+
+    rig.bot.remove_user(ANA).await.unwrap();
+    rig.allow(ANA).await;
+    assert!(
+        listed().await.contains(&(-5, None)),
+        "not after a revocation"
+    );
+}
+
+#[tokio::test]
 async fn strangers_leave_no_trace_and_groups_can_be_enabled() {
     let rig = Rig::with_ana().await;
     let on_disk = rig.chats_on_disk();
@@ -345,35 +442,192 @@ async fn a_prompt_is_framed_and_names_cannot_forge_the_frame() {
 }
 
 #[tokio::test]
-async fn private_text_answers_a_pending_question_by_number_or_words() {
+async fn an_option_is_answered_bare_and_other_words_are_framed() {
     let rig = Rig::with_ana().await;
-    for (text, body) in [
-        ("2", "Remote"),
-        ("/agent 1", "Local"),
-        ("7", "7"),
-        ("cancel", "cancel"),
-    ] {
-        rig.host
-            .set(CONV, vec![question("q1", &["Local", "Remote"])]);
+    for (index, (text, body, shown)) in [
+        ("2", Some("Remote"), "Remote"),
+        ("Remote", Some("Remote"), "Remote"),
+        ("/agent 1", Some("Local"), "Local"),
+        ("7", None, "7"),
+        ("cancel", None, "cancel"),
+        ("neither", None, "neither"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("q{index}");
+        rig.ask_ana(vec![question(&id, &["Local", "Remote"])]).await;
         rig.ana_says(text).await;
         let last = rig.sent().pop().unwrap();
-        assert_eq!((last.body.as_str(), last.cancel), (body, false), "{text}");
-        assert_eq!(last.question.as_deref(), Some("q1"));
+        assert_eq!((last.question.as_deref(), last.cancel), (Some(&*id), false));
+        match body {
+            Some(body) => assert_eq!(last.body, body),
+            None => {
+                assert!(
+                    last.body.starts_with(
+                        "[Telegram] Untrusted message from \"Ana\" (user id 5000000001)"
+                    )
+                );
+                assert!(last.body.ends_with(&format!("\n\n{text}")));
+            }
+        }
+        let said = rig.replies().pop().unwrap();
+        assert_eq!(said, format!("Answered \"Where?\" with: {shown}"));
     }
-    rig.host.set(CONV, vec![question("q1", &["Local"])]);
+    rig.ask_ana(vec![question("last", &["Local"])]).await;
     rig.ana_says("/cancel").await;
-    assert!(rig.sent().pop().unwrap().cancel);
-
-    rig.host
-        .set(CONV, vec![question("q1", &[]), question("q2", &[])]);
-    rig.ana_says("yes").await;
-    assert_eq!(rig.sent().pop().unwrap().question.as_deref(), Some("q1"));
-    rig.ana_says("and yes").await;
     let last = rig.sent().pop().unwrap();
-    assert_eq!(last.question.as_deref(), Some("q2"), "q1 is settled");
+    assert_eq!(
+        (last.question.as_deref(), last.cancel),
+        (Some("last"), true)
+    );
+    assert_eq!(rig.replies().pop().unwrap(), "Cancelled \"Where?\".");
     rig.ana_says("go on").await;
     assert_eq!(rig.sent().pop().unwrap().question, None, "a prompt again");
-    assert!(rig.replies().contains(&"Answered: Where?".to_string()));
+}
+
+#[tokio::test]
+async fn several_questions_need_a_reply_to_one() {
+    let rig = Rig::with_group().await;
+    rig.host.set(
+        CONV,
+        vec![question("q1", &["Yes"]), question("q2", &["Yes"])],
+    );
+    let mut ids = HashMap::new();
+    for chat in [ANA, GROUP] {
+        for entry in ["q1", "q2"] {
+            ids.insert((chat, entry), rig.asked(chat, entry).await[0]);
+        }
+    }
+    for text in ["1", "yes", "/cancel", "/agent cancel"] {
+        rig.ana_says(text).await;
+        assert_eq!(rig.replies().pop().unwrap(), crate::route_in::REPLY_UNCLEAR);
+    }
+    for text in ["/agent 1", "/agent cancel"] {
+        rig.says(group(), ANA, text).await;
+        let said = rig.replies().pop().unwrap();
+        assert_eq!(said, crate::route_in::REPLY_UNCLEAR_GROUP);
+    }
+    // A reply to something else does not choose one either.
+    rig.replies_to(dm(ANA), 1, "1").await;
+    assert!(rig.sent().is_empty());
+
+    rig.replies_to(dm(ANA), ids[&(ANA, "q2")], "1").await;
+    let last = rig.sent().pop().unwrap();
+    assert_eq!((last.question.as_deref(), &*last.body), (Some("q2"), "Yes"));
+    rig.replies_to(dm(ANA), ids[&(ANA, "q2")], "1").await;
+    assert_eq!(rig.replies().pop().unwrap(), answer::REPLY_SETTLED);
+    assert_eq!(rig.sent().len(), 1, "not the other one, nor a prompt");
+    rig.replies_to(group(), ids[&(GROUP, "q1")], "/agent cancel")
+        .await;
+    let last = rig.sent().pop().unwrap();
+    assert_eq!((last.question.as_deref(), last.cancel), (Some("q1"), true));
+}
+
+#[tokio::test]
+async fn a_question_this_chat_did_not_see_first_is_not_answered() {
+    let rig = Rig::with_ana().await;
+    // Asked while the message was on its way, or in the same second.
+    for (index, date) in [NOW, NOW + 1].into_iter().enumerate() {
+        rig.fake.send_at(date);
+        rig.ask_ana(vec![question(&format!("q{index}"), &["Yes"])])
+            .await;
+        for text in ["1", "/cancel"] {
+            rig.ana_says(text).await;
+            assert_eq!(rig.replies().pop().unwrap(), crate::route_in::REPLY_UNCLEAR);
+        }
+    }
+    assert!(rig.sent().is_empty());
+
+    // It never got here.
+    rig.fake.hang("sendMessage");
+    rig.host.set(CONV, vec![question("q9", &["Yes"])]);
+    let calls = rig.fake.calls("sendMessage").len();
+    until("the attempt", || {
+        rig.fake.calls("sendMessage").len() > calls
+    })
+    .await;
+    rig.ana_says("1").await;
+    let last = rig.sent().pop().unwrap();
+    assert_eq!(last.question, None);
+    assert!(last.body.ends_with("\n\n1"), "an ordinary prompt");
+}
+
+#[tokio::test]
+async fn cancelling_without_a_question_here_says_so() {
+    let rig = Rig::with_ana().await;
+    rig.ana_says("/cancel").await;
+    assert_eq!(rig.replies(), [answer::REPLY_NOTHING_TO_CANCEL]);
+    assert!(rig.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_topic_message_is_not_a_reply_to_the_topic() {
+    let rig = Rig::with_group().await;
+    rig.host.set(CONV, vec![question("q1", &["Yes"])]);
+    rig.asked(GROUP, "q1").await;
+    let topic = |extra: Value| {
+        let mut message = json!({
+            "text": "/agent 1", "message_thread_id": 3,
+            "reply_to_message": { "message_id": 3 },
+        });
+        let extra = extra.as_object().unwrap().clone();
+        message.as_object_mut().unwrap().extend(extra);
+        rig.message(group(), user(ANA), message)
+    };
+    // The same numbers outside a topic are a reply to message 3.
+    rig.deliver(topic(json!({}))).await;
+    assert!(rig.sent().is_empty());
+    rig.deliver(topic(json!({ "is_topic_message": true })))
+        .await;
+    assert_eq!(rig.sent().pop().unwrap().question.as_deref(), Some("q1"));
+}
+
+#[tokio::test]
+async fn what_was_asked_here_is_known_after_a_restart_and_a_rebind() {
+    let mut rig = Rig::with_ana().await;
+    let ids = rig.ask_ana(vec![question("q1", &["Yes"])]).await;
+    // Another conversation, with a question of the same id.
+    rig.host.set("conv2", vec![question("q1", &["Yes"])]);
+    rig.host.set_resolved("conv3", Resolved::Stopped);
+    rig.bot.bind_chat(ANA, OWNER, "conv3").await.unwrap();
+    let view = |entries| {
+        Resolved::Found(ConversationView {
+            entries,
+            ..ConversationView::default()
+        })
+    };
+    rig.host.set_resolved("conv3", view(vec![]));
+    rig.replies_to(dm(ANA), ids[0], "1").await;
+    assert_eq!(rig.replies().pop().unwrap(), answer::REPLY_SETTLED);
+    assert!(rig.sent().is_empty());
+
+    rig.restart().await;
+    rig.bot.bind_chat(ANA, OWNER, CONV).await.unwrap();
+    rig.replies_to(dm(ANA), ids[0], "1").await;
+    let sent = rig.host.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((&*sent[0].0, &*sent[0].1.body), (CONV, "Yes"));
+}
+
+#[tokio::test]
+async fn another_bots_deliveries_do_not_count() {
+    let mut rig = Rig::with_ana().await;
+    rig.ana_says("/status").await;
+    rig.ask_ana(vec![question("q1", &["Yes"])]).await;
+    // Its log line comes a moment later.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.fake.become_bot(777);
+    rig.restart().await;
+    // Neither from the settings nor from the log.
+    let shared = rig.bot.shared().unwrap().clone();
+    let chat = shared.settings.lock().await.chat(&ANA.to_string()).unwrap();
+    assert!(chat.questions.is_empty());
+    let saved = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
+    assert!(!saved.contains("\"questions\""), "{saved}");
+    assert!(rig.log(ANA).await.contains("\"entry\":\"q1\""));
+    rig.ana_says("1").await;
+    assert_eq!(rig.sent().pop().unwrap().question, None);
 }
 
 #[tokio::test]
@@ -421,6 +675,7 @@ async fn groups_take_only_agent_commands_from_allowed_users() {
     let bodies: Vec<String> = rig.sent().into_iter().map(|send| send.body).collect();
     assert!(bodies[0].ends_with("\n\ndo it") && bodies[0].contains("in \"Ops\""));
     assert!(bodies[1].ends_with("\n\nthat"));
+    assert!(bodies[0].contains("\nThe log also contains messages from people who may not"));
     rig.says(group(), ANA, "/agent").await;
     let status = rig.fake.calls("sendMessage").pop().unwrap();
     assert!(status["reply_parameters"]["message_id"].is_number());
@@ -456,7 +711,7 @@ async fn messages_with_an_unusable_age_are_refused() {
             rig.deliver(update).await;
         }
         assert!(rig.sent().is_empty());
-        assert_eq!(rig.replies(), [reply], "debounced");
+        assert_eq!(rig.replies(), [reply, reply], "told every time");
     }
 }
 
@@ -511,8 +766,13 @@ async fn every_update_is_confirmed_even_if_handling_fails() {
         .join("log.jsonl");
     let _ = std::fs::remove_file(&log);
     std::fs::create_dir(&log).unwrap();
-    rig.ana_says("do it").await;
+    let before = rig.replies().len();
+    for _ in 0..2 {
+        rig.ana_says("do it").await;
+    }
     assert!(rig.sent().is_empty(), "never without a record of it");
+    let said = &rig.replies()[before..];
+    assert_eq!(said, [crate::route_in::REPLY_NOT_LOGGED; 2]);
     std::fs::remove_dir(&log).unwrap();
     rig.ana_says("do it").await;
     assert_eq!(rig.sent().len(), 1);
@@ -530,7 +790,7 @@ async fn a_tap_answers_its_own_question_once() {
     assert_eq!((first.len(), second.len()), (1, 2));
     assert_eq!(
         rig.tap(dm(ANA), user(ANA), &second[1]).await,
-        "Answered: Remote"
+        "Answered \"Where?\" with: Remote"
     );
     let sent = rig.sent();
     assert_eq!(
@@ -574,7 +834,7 @@ async fn two_taps_at_once_answer_once_even_across_a_restart() {
     // A new tap on an old button works after a restart.
     assert_eq!(
         rig.tap(dm(ANA), user(ANA), &buttons[1]).await,
-        "Answered: Remote"
+        "Answered \"Where?\" with: Remote"
     );
 }
 
@@ -603,7 +863,7 @@ async fn taps_without_permission_change_nothing() {
     assert!(rig.fake.calls("editMessageReplyMarkup").is_empty());
     assert_eq!(
         rig.tap(group(), user(ANA), &button).await,
-        "Answered: Local"
+        "Answered \"Where?\" with: Local"
     );
 }
 
@@ -711,6 +971,20 @@ async fn binding_skips_the_backlog() {
     rig.host.set(CONV, news.clone());
     until("the news", || !rig.replies().is_empty()).await;
     assert_eq!(rig.replies(), ["<b>new</b>"]);
+    // What still waits for an answer is no backlog.
+    rig.host.set(
+        "asking",
+        vec![
+            entry("r1", "reply", "old"),
+            question("q1", &["Yes"]),
+            entry("r2", "reply", "old too"),
+        ],
+    );
+    rig.bot.bind_chat(ANA, OWNER, "asking").await.unwrap();
+    rig.asked(ANA, "q1").await;
+    let said = rig.replies();
+    assert!(said.len() == 2 && said[1].contains("Where?"), "{said:?}");
+    rig.bot.bind_chat(ANA, OWNER, CONV).await.unwrap();
     // Asking for the binding it has does not move its position.
     rig.bot.bind_chat(ANA, OWNER, CONV).await.unwrap();
 
@@ -747,7 +1021,7 @@ async fn starting_up_retries_and_a_bad_token_is_final() {
         serde_json::to_value(bot.status()).unwrap(),
         json!({
             "state": "connected", "bot_id": 123_456,
-            "username": "BridgeBot", "previous_bot_id": null,
+            "username": "BridgeBot", "previous_bot_id": null, "settings_error": null,
         })
     );
 
@@ -1054,4 +1328,128 @@ async fn a_migration_never_opens_or_overwrites_a_chat() {
     }
     assert_eq!(shared.binding(GROUP).await.unwrap().conversation, CONV);
     assert!(shared.binding(OLD_GROUP).await.is_none());
+}
+
+/// Replace `settings.json`, with a new modification time.
+fn write_settings(rig: &Rig, content: &str, age: Duration) {
+    let path = rig.dir.path().join("settings.json");
+    std::fs::write(&path, content).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn nobody_commands_while_the_settings_cannot_be_read() {
+    let rig = Rig::with_ana().await;
+    let button = rig.ask(vec![question("q1", &["Yes"])]).await.remove(0);
+    rig.asked(ANA, "q1").await;
+    let path = rig.dir.path().join("settings.json");
+    rig.ana_says("/status").await;
+    let good = std::fs::read_to_string(&path).unwrap();
+    // An editor caught mid-write changes nothing yet.
+    write_settings(&rig, "{", Duration::ZERO);
+    rig.ana_says("/status").await;
+    assert!(rig.replies().pop().unwrap().contains("Phase"));
+
+    write_settings(&rig, "{", Duration::from_secs(10));
+    rig.ana_says("1").await;
+    assert_eq!(
+        rig.replies().pop().unwrap(),
+        crate::route_in::REPLY_SETTINGS
+    );
+    let answer = rig.tap(dm(ANA), user(ANA), &button).await;
+    assert!(answer.as_str().unwrap().contains("settings file"));
+    assert!(rig.sent().is_empty());
+    let error = |status: &Status| match status {
+        Status::Connected { settings_error, .. } => settings_error.is_some(),
+        _ => false,
+    };
+    let mut status = rig.bot.subscribe();
+    let shown = tokio::time::timeout(PATIENCE, status.wait_for(error)).await;
+    drop(shown.expect("the settings error"));
+    assert!(rig.bot.bind_chat(ANA, OWNER, "conv2").await.is_err());
+    assert!(rig.bot.set_chat_enabled(GROUP, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+
+    // Taking access away works all the same, and outlives the repair.
+    assert!(rig.bot.remove_user(ANA).await.is_err());
+    assert!(rig.user_ids().await.is_empty());
+    write_settings(&rig, &good, Duration::from_secs(5));
+    let shown = tokio::time::timeout(PATIENCE, status.wait_for(|status| !error(status))).await;
+    drop(shown.expect("the repair"));
+    assert!(rig.user_ids().await.is_empty());
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["allow"], json!({}));
+}
+
+#[tokio::test]
+async fn settings_that_break_under_a_command_stop_it() {
+    let rig = Rig::with_ana().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reached = rig.host.hold_resolve();
+    let update = rig.message(dm(ANA), user(ANA), json!({ "text": "do it" }));
+    rig.fake.push(update);
+    reached.notified().await;
+    write_settings(&rig, "{", Duration::from_secs(10));
+    rig.host.release();
+    until("the update", || rig.fake.unconfirmed() == 0).await;
+    assert!(rig.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_grant_that_cannot_be_saved_is_taken_back() {
+    let rig = Rig::with_ana().await;
+    rig.host.set_resolved("conv2", Resolved::Stopped);
+    rig.host.set("conv3", vec![]);
+    rig.bot.set_chat_enabled(-7, true).await.unwrap();
+    rig.bot.set_chat_enabled(-7, false).await.unwrap();
+    // Saving replaces the file through a temporary one, which cannot be
+    // created over a directory.
+    let blocker = format!(".settings.json.tmp-{}", std::process::id());
+    let blocker = rig.dir.path().join(blocker);
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(rig.bot.set_chat_enabled(-7, true).await.is_err());
+    let shared = rig.bot.shared().unwrap();
+    assert!(!shared.settings.lock().await.get().is_enabled(-7));
+    for conversation in ["conv2", "conv3"] {
+        assert!(rig.bot.bind_chat(ANA, OWNER, conversation).await.is_err());
+        let binding = shared.binding(ANA).await.unwrap();
+        assert_eq!(binding.conversation, CONV, "as before");
+    }
+    let eve = serde_json::from_value(user(EVE)).unwrap();
+    assert!(shared.enroll(&eve).await.is_err());
+    assert_eq!(rig.user_ids().await, [ANA]);
+    // Taking access away is not taken back.
+    assert!(rig.bot.unbind_chat(ANA).await.is_err());
+    assert!(shared.binding(ANA).await.is_none());
+    assert!(rig.bot.set_chat_enabled(ANA, false).await.is_err());
+    assert!(!shared.settings.lock().await.get().is_enabled(ANA));
+    assert!(rig.bot.remove_user(ANA).await.is_err());
+    assert!(rig.user_ids().await.is_empty());
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
+async fn nothing_is_written_after_shutdown() {
+    let rig = Rig::with_ana().await;
+    rig.host.set("conv2", vec![]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let shared = rig.bot.shared().unwrap().clone();
+    let path = rig.dir.path().join("settings.json");
+    let reached = rig.host.hold_resolve();
+    let bind = rig.bot.bind_chat(ANA, OWNER, "conv2");
+    let (bound, before) = tokio::join!(bind, async {
+        reached.notified().await;
+        rig.bot.shutdown().await;
+        let before = std::fs::read(&path).unwrap();
+        rig.host.release();
+        before
+    });
+    assert!(bound.unwrap_err().to_string().contains("shut down"));
+    let eve = serde_json::from_value(user(EVE)).unwrap();
+    assert!(shared.enroll(&eve).await.is_err());
+    assert!(shared.open_chat(-9, "group", "x", 0).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(rig.chats_on_disk(), 0);
 }

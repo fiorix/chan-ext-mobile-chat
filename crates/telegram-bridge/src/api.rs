@@ -188,6 +188,9 @@ pub struct Message {
     /// The id of the message this one replies to.
     pub reply_to: Option<i64>,
     pub thread_id: Option<i64>,
+    /// Whether `thread_id` is a forum topic. What is written there without
+    /// replying to anything names the topic's first message in `reply_to`.
+    pub is_topic_message: bool,
     /// Whether it carries content other than `text` and `caption`.
     pub has_media: bool,
     /// The kind of that content; set exactly when `has_media` is.
@@ -283,6 +286,8 @@ impl TryFrom<Value> for Message {
             caption: Option<String>,
             reply_to_message: Option<Reply>,
             message_thread_id: Option<i64>,
+            #[serde(default)]
+            is_topic_message: bool,
             migrate_to_chat_id: Option<i64>,
             migrate_from_chat_id: Option<i64>,
         }
@@ -304,6 +309,7 @@ impl TryFrom<Value> for Message {
             caption: raw.caption,
             reply_to: raw.reply_to_message.map(|reply| reply.message_id),
             thread_id: raw.message_thread_id,
+            is_topic_message: raw.is_topic_message,
             has_media: media.is_some(),
             media,
             is_forwarded,
@@ -436,6 +442,14 @@ impl OutgoingMessage {
     }
 }
 
+/// A message Telegram accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SentMessage {
+    pub message_id: i64,
+    /// Unix time, by the clock that also stamps incoming messages.
+    pub date: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
     /// Scheme and host, without a trailing slash. Requests carry the token,
@@ -530,10 +544,11 @@ impl ApiClient {
 
     /// Send a message and return its id.
     pub fn send_message(&self, message: &OutgoingMessage) -> Result<i64, ApiError> {
-        #[derive(Deserialize)]
-        struct Sent {
-            message_id: i64,
-        }
+        self.send(message).map(|sent| sent.message_id)
+    }
+
+    /// Send a message and return what Telegram says about it.
+    pub fn send(&self, message: &OutgoingMessage) -> Result<SentMessage, ApiError> {
         let mut params = json!({
             "chat_id": message.chat_id,
             "text": message.text,
@@ -554,8 +569,7 @@ impl ApiClient {
         if let Some(keyboard) = &message.keyboard {
             params["reply_markup"] = json!(keyboard);
         }
-        let sent: Sent = self.call("sendMessage", &params)?;
-        Ok(sent.message_id)
+        self.call("sendMessage", &params)
     }
 
     /// Acknowledge a button press, which stops its progress indicator. `text`

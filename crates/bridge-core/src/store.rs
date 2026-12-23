@@ -105,6 +105,16 @@ pub struct ChatDir {
     pub meta: ChatMeta,
 }
 
+/// One message of an entry, or a note that the entry was given up on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SentPart {
+    pub entry: String,
+    pub message: String,
+    /// Unix time by the local clock.
+    pub at: i64,
+    pub failed: bool,
+}
+
 /// The on-disk chat store: chat directories, JSONL logs and rotation.
 pub struct ChatStore<T> {
     root: PathBuf,
@@ -114,6 +124,7 @@ pub struct ChatStore<T> {
     dirs: HashMap<String, PathBuf>,
     /// jid to the last `SEEN_WINDOW` message ids, in arrival order.
     seen: HashMap<String, VecDeque<String>>,
+    closed: bool,
     transport: PhantomData<fn() -> T>,
 }
 
@@ -128,8 +139,21 @@ impl<T: Transport> ChatStore<T> {
             log_keep,
             dirs: HashMap::new(),
             seen: HashMap::new(),
+            closed: false,
             transport: PhantomData,
         })
+    }
+
+    /// Write nothing from now on; see [`SettingsStore::close`].
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed {
+            bail!("The bridge has shut down, so nothing was written.");
+        }
+        Ok(())
     }
 
     /// Open (creating if needed) the chat directory for `jid`, link it in the
@@ -150,6 +174,7 @@ impl<T: Transport> ChatStore<T> {
         display_name: &str,
         now_unix: u64,
     ) -> Result<ChatDir> {
+        self.ensure_open()?;
         let update_name = !display_name.is_empty();
         let display_name = if update_name { display_name } else { jid };
         let name = settings
@@ -302,6 +327,7 @@ impl<T: Transport> ChatStore<T> {
     /// the message id was already seen in this chat. The id counts as seen
     /// only once its line is written, so a failed write can be redelivered.
     pub fn append(&mut self, jid: &str, record: &LogRecord) -> Result<bool> {
+        self.ensure_open()?;
         if self
             .seen
             .get(jid)
@@ -337,6 +363,41 @@ impl<T: Transport> ChatStore<T> {
         }
         window.push_back(record.id.clone());
         Ok(true)
+    }
+
+    /// What the log says was sent here for a conversation's entries, oldest
+    /// first. The bridge's own fields say so, never a message's text. An
+    /// unreadable log only shortens the answer.
+    pub(crate) fn sent_parts(&self, jid: &str, conversation: &str) -> Vec<SentPart> {
+        let Some(dir) = self.dirs.get(jid) else {
+            return Vec::new();
+        };
+        let rotated = (1..=self.log_keep)
+            .rev()
+            .map(|n| dir.join(format!("log.{n}.jsonl")));
+        let mut parts = Vec::new();
+        for path in rotated.chain([dir.join("log.jsonl")]) {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let records = bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<LogRecord>(line).ok())
+                .filter(|record| {
+                    record.from_me && record.conversation.as_deref() == Some(conversation)
+                });
+            for record in records {
+                if let (Some(entry), Some(origin)) = (record.entry, record.origin) {
+                    parts.push(SentPart {
+                        entry,
+                        message: record.id,
+                        at: i64::try_from(record.ts_unix).unwrap_or(i64::MAX),
+                        failed: origin != "agent",
+                    });
+                }
+            }
+        }
+        parts
     }
 
     /// Shift `log.N.jsonl` to `log.N+1` up to `log_keep`, dropping what falls
@@ -519,6 +580,18 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_closed_store_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(dir.path(), 1024, 10);
+        let mut settings = settings(dir.path());
+        let chat = open(&mut store, &mut settings, "a", "A");
+        store.close();
+        assert!(store.append("a", &record("m1", "a", "x")).is_err());
+        assert!(!chat.dir.join("log.jsonl").exists());
+        assert!(store.ensure_chat(&mut settings, "b", "dm", "B", 1).is_err());
     }
 
     #[test]

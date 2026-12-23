@@ -19,6 +19,21 @@ pub struct Outgoing<'a> {
     pub question: Option<QuestionPrompt<'a>>,
 }
 
+/// A message the service accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub id: String,
+    /// The service's own time for it, in the clock that stamps incoming
+    /// messages, when it said.
+    pub at: Option<i64>,
+}
+
+impl From<String> for Sent {
+    fn from(id: String) -> Self {
+        Sent { id, at: None }
+    }
+}
+
 /// The question an [`Outgoing`] message asks, for a transport that can offer
 /// its options as controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,13 +59,13 @@ pub trait Sink: Send + Sync {
     fn send_text(&self, chat: &ChatId, text: &str) -> impl Future<Output = Result<String>> + Send;
 
     /// Send one message rendered by [`crate::transport::Transport::render`],
-    /// with the same result as [`Sink::send_text`], which it defaults to.
+    /// failing like [`Sink::send_text`], which it defaults to.
     fn send_rendered(
         &self,
         chat: &ChatId,
         message: Outgoing<'_>,
-    ) -> impl Future<Output = Result<String>> + Send {
-        self.send_text(chat, message.text)
+    ) -> impl Future<Output = Result<Sent>> + Send {
+        async move { self.send_text(chat, message.text).await.map(Sent::from) }
     }
 }
 

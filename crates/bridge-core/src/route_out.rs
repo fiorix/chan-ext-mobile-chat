@@ -31,10 +31,11 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::answer::LOCAL_CLOCK_MARGIN_SECS;
 use crate::host::{EntryView, Host, QuestionStatus, Resolved};
 use crate::ids::{fingerprint, new_id};
 use crate::settings::{ForwardCursor, ForwardOpen, ForwardPending, SettingsDoc, SettingsStore};
-use crate::sink::{ChatId, Outgoing, QuestionPrompt, SendFailure, SendFailureKind, Sink};
+use crate::sink::{ChatId, Outgoing, QuestionPrompt, SendFailure, SendFailureKind, Sent, Sink};
 use crate::store::{ChatStore, LogRecord};
 use crate::transport::{Rendered, Transport};
 
@@ -241,8 +242,8 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
             // Bound without a recorded position, as a hand-edited binding is:
             // what is already there is history, not news.
             None if !primed => {
-                self.prime(binding, &assistant).await?;
-                return Ok(0);
+                cursor = self.prime(binding, &assistant).await?;
+                assistant.len()
             }
             None => 0,
             Some(mark) => match assistant.iter().position(|entry| entry.id == mark) {
@@ -252,8 +253,8 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 // The mark names nothing in this conversation. Resume from the
                 // current end rather than replaying the backlog.
                 None => {
-                    self.prime(binding, &assistant).await?;
-                    return Ok(0);
+                    cursor = self.prime(binding, &assistant).await?;
+                    assistant.len()
                 }
             },
         };
@@ -320,20 +321,17 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
         Ok(forwarded)
     }
 
-    /// Set the cursor at the conversation's current end without sending.
-    async fn prime(&self, binding: Binding<'_>, assistant: &[&EntryView]) -> Result<()> {
-        let (entry, open) = primed_cursor(
-            assistant
-                .iter()
-                .map(|entry| (entry.id.as_str(), entry.kind.as_str())),
-        );
+    /// Set the cursor at the conversation's current end, leaving only questions
+    /// that wait for an answer to be sent.
+    async fn prime(&self, binding: Binding<'_>, assistant: &[&EntryView]) -> Result<ForwardCursor> {
+        let (entry, open) = primed_cursor_with_questions(assistant.iter().copied());
         let cursor = ForwardCursor {
             entry,
             open,
             pending: Vec::new(),
         };
         self.save_cursor(binding, &cursor).await?;
-        Ok(())
+        Ok(cursor)
     }
 
     async fn still_bound(&self, binding: Binding<'_>) -> bool {
@@ -404,6 +402,8 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
             if self.wait_ready(binding, &entry.id).await? {
                 state.failures = 0;
             }
+            // A message whose position cannot be saved would be sent again.
+            self.settings.lock().await.ensure_writable()?;
             if !self.still_bound(binding).await {
                 self.observer.clear_blocked(binding.jid);
                 return Ok(Delivery::Rebound);
@@ -414,7 +414,20 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 question: prompt.filter(|_| last),
             };
             match self.sink.send_rendered(&chat, message).await {
-                Ok(id) => {
+                Ok(Sent { id, at }) => {
+                    if prompt.is_some() {
+                        let complete_at = last.then(|| at.unwrap_or_else(local_delivery_time));
+                        // On a failure it stays in memory, and the cursor's own
+                        // save reports it.
+                        let _ = self.settings.lock().await.note_question(
+                            binding.jid,
+                            binding.owner,
+                            binding.conversation,
+                            &entry.id,
+                            &id,
+                            complete_at,
+                        );
+                    }
                     self.log_sent(
                         binding.jid,
                         binding.conversation,
@@ -653,6 +666,12 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
     }
 }
 
+/// When a message just sent was there for sure, by a service's clock that may
+/// be a little behind this one.
+fn local_delivery_time() -> i64 {
+    chrono::Utc::now().timestamp() + LOCAL_CLOCK_MARGIN_SECS
+}
+
 /// The question an entry still needs answered, for its last message.
 fn question_prompt(entry: &EntryView) -> Option<QuestionPrompt<'_>> {
     let question = entry.question.as_ref()?;
@@ -697,6 +716,26 @@ pub fn primed_cursor<'a>(
             }
         }
     }
+    (watermark, open)
+}
+
+/// [`primed_cursor`] for the assistant's `entries`, with the questions among
+/// them that still wait for an answer left open too, so that a new binding
+/// delivers those.
+pub fn primed_cursor_with_questions<'a>(
+    entries: impl Iterator<Item = &'a EntryView> + Clone,
+) -> (Option<String>, Vec<ForwardOpen>) {
+    let assistant = entries.filter(|entry| entry.role == "assistant");
+    let (watermark, mut open) = primed_cursor(
+        assistant
+            .clone()
+            .map(|entry| (entry.id.as_str(), entry.kind.as_str())),
+    );
+    let waiting = assistant.filter(|entry| question_prompt(entry).is_some());
+    open.extend(waiting.map(|entry| ForwardOpen {
+        id: entry.id.clone(),
+        sent: None,
+    }));
     (watermark, open)
 }
 
@@ -2151,12 +2190,96 @@ mod tests {
         fixture
             .host
             .bind(view(vec![entry("m1", "reply", "THE FINAL ANSWER")]));
-        std::fs::remove_file(&fixture.settings_path).unwrap();
-        std::fs::create_dir(&fixture.settings_path).unwrap();
+        // The temporary file of a save cannot be created over a directory.
+        let blocker = fixture
+            .settings_path
+            .with_file_name(format!(".settings.json.tmp-{}", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
         let task = spawn_run(&fixture);
         tokio::time::sleep(Duration::from_secs(600)).await;
-        task.abort();
         assert_eq!(fixture.sink.bodies(), ["THE FINAL ANSWER"]);
+        // Nor does anything else go out until a save works again.
+        fixture.host.bind(view(vec![
+            entry("m1", "reply", "THE FINAL ANSWER"),
+            entry("m2", "reply", "more"),
+        ]));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(fixture.sink.bodies().len(), 1);
+        std::fs::remove_dir(&blocker).unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        task.abort();
+        assert_eq!(fixture.sink.bodies(), ["THE FINAL ANSWER", "more"]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_while_the_settings_cannot_be_read() {
+        let fixture = fixture(true);
+        fixture
+            .host
+            .bind(view(vec![entry("m1", "reply", "answer")]));
+        let good = std::fs::read(&fixture.settings_path).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&fixture.settings_path, "{").unwrap();
+        let forwarder = fixture.forwarder();
+        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
+        assert!(fixture.sink.bodies().is_empty());
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&fixture.settings_path, good).unwrap();
+        forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+        assert_eq!(fixture.sink.bodies(), ["answer"]);
+    }
+
+    #[tokio::test]
+    async fn a_question_is_remembered_with_every_message_it_went_out_as() {
+        let fixture = fixture(true);
+        fixture.host.bind(view(vec![
+            entry("m1", "reply", "plain"),
+            question("q1", &"word ".repeat(1200), &["Yes"]),
+        ]));
+        fixture.sink.fail_after(Some(2));
+        let forwarder = fixture.forwarder();
+        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
+        let known = |chat: Option<crate::settings::ChatSettings>| chat.unwrap().questions;
+        let partly = known(fixture.settings.lock().await.chat(JID));
+        assert_eq!(partly.len(), 1, "the plain reply is not one");
+        assert_eq!((partly[0].messages.len(), partly[0].complete_at), (1, None));
+
+        fixture.sink.fail_after(None);
+        let before = chrono::Utc::now().timestamp();
+        forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+        let mut reopened = SettingsStore::new(fixture.settings_path.clone()).unwrap();
+        let questions = known(reopened.chat(JID));
+        assert_eq!(questions[0].entry, "q1");
+        assert!(questions[0].is_from(OWNER, CONV));
+        assert_eq!(questions[0].messages.len(), 2);
+        assert!(questions[0].complete_at.unwrap() >= before + LOCAL_CLOCK_MARGIN_SECS);
+    }
+
+    #[tokio::test]
+    async fn binding_can_deliver_waiting_questions_without_the_backlog() {
+        let fixture = fixture(true);
+        let mut settled = question("q2", "Settled?", &["Yes"]);
+        settled.question.as_mut().unwrap().status = QuestionStatus::Answered;
+        let entries = vec![
+            entry("m1", "reply", "old"),
+            question("q1", "Now?", &["Yes"]),
+            settled,
+            entry("m2", "reply", "old too"),
+        ];
+        fixture.host.bind(view(entries.clone()));
+        let (mark, open) = primed_cursor_with_questions(entries.iter());
+        assert_eq!(mark.as_deref(), Some("m2"));
+        fixture
+            .settings
+            .lock()
+            .await
+            .set_binding_at(JID, CONV, OWNER, mark.as_deref(), open)
+            .unwrap();
+        let forwarder = fixture.forwarder();
+        for _ in 0..2 {
+            forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+            assert_eq!(fixture.sink.bodies(), ["Now?"]);
+        }
     }
 
     /// Waits for a client the way the live sink does, until released.
@@ -2301,13 +2424,14 @@ mod tests {
         .unwrap();
 
         let forwarder = fixture.forwarder();
-        assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 0);
-        assert!(fixture.sink.sent().is_empty(), "history is not sent");
+        assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 1);
+        let sent = fixture.sink.bodies();
+        assert_eq!(sent.len(), 1, "of the history, only the open question");
         assert_eq!(fixture.last_forwarded().as_deref(), Some("q1"));
 
         fixture.host.push_entry(entry("r1", "reply", "fresh"));
         assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 1);
-        assert_eq!(fixture.sink.bodies(), ["fresh"]);
+        assert_eq!(fixture.sink.bodies()[1..], ["fresh"]);
     }
 
     #[tokio::test]
@@ -2488,7 +2612,7 @@ mod tests {
             panic!("forwarded entries go through send_rendered")
         }
 
-        async fn send_rendered(&self, _chat: &ChatId, message: Outgoing<'_>) -> Result<String> {
+        async fn send_rendered(&self, _chat: &ChatId, message: Outgoing<'_>) -> Result<Sent> {
             *self.attempts.lock().unwrap() += 1;
             if let Some(delay) = *self.retry_after.lock().unwrap() {
                 return Err(SendFailure::new(SendFailureKind::Unknown, "slow down")
@@ -2501,7 +2625,7 @@ mod tests {
                     .question
                     .map(|question| (question.entry.to_string(), question.options.to_vec())),
             );
-            Ok(format!("id-{}", sent.len()))
+            Ok(format!("id-{}", sent.len()).into())
         }
     }
 
