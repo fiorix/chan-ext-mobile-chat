@@ -31,6 +31,9 @@ const ui = Object.fromEntries(
     "whatsapp",
     "whatsapp-body",
     "whatsapp-activity",
+    "telegram",
+    "telegram-state",
+    "telegram-body",
     "chat",
     "detail",
     "connect-agent",
@@ -78,6 +81,15 @@ const state = {
   waAllowLoading: false,
   waTrust: new Map(),
   waActivity: newActivity(),
+  telegram: null,
+  tgUsers: null,
+  tgChats: null,
+  tgLink: null,
+  tgNote: "",
+  tgTimer: null,
+  tgLoading: false,
+  tgReload: false,
+  tgRenderPending: false,
 };
 const phases = {
   starting: "Starting agent",
@@ -200,6 +212,10 @@ function connect() {
       state.pending.delete(message.id);
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new Error(message.error));
+    } else if (message.type === "telegram_status") {
+      applyTelegramStatus(message);
+    } else if (message.type === "telegram_changed") {
+      refreshTelegram();
     } else if (typeof message.state === "string") {
       // WhatsApp status pushes carry no "type"; they are the whatsapp_status
       // payload itself.
@@ -220,7 +236,8 @@ function connect() {
     for (const [key, pending] of state.pending) {
       // A watch request belongs to this socket's feed, and replaying one on
       // the next socket would subscribe it behind the view's back. A trust
-      // decision is the operator's to repeat, never something to resend.
+      // decision is the operator's to repeat, never something to resend, and
+      // so is an enrollment link.
       if (
         [
           "hello",
@@ -230,6 +247,8 @@ function connect() {
           "whatsapp_watch",
           "whatsapp_watch_backfill",
           "whatsapp_trust_sender",
+          "telegram_enroll",
+          "telegram_acknowledge_bot",
         ].includes(pending.payload.op)
       ) {
         state.pending.delete(key);
@@ -239,6 +258,7 @@ function connect() {
       }
     }
     renderHeader();
+    renderTelegram();
     setTimeout(connect, state.retryDelay);
     state.retryDelay = Math.min(state.retryDelay * 2, 8000);
   });
@@ -272,7 +292,7 @@ function applySnapshot(snapshot) {
     if (snapshot.agents.includes(selectedAgent)) ui.agent.value = selectedAgent;
     ui.agent.dataset.roster = JSON.stringify(snapshot.agents);
   }
-  renderRecent(snapshot.conversations);
+  if (renderRecent(snapshot.conversations)) renderTelegramUnlessEditing();
   ui["restore-note"].hidden =
     snapshot.persistent_host && !!state.context?.tab_id;
   ui["load-errors"].hidden = snapshot.errors.length === 0;
@@ -468,9 +488,10 @@ function renderSaved() {
         : "";
 }
 
+// Returns whether the list changed.
 function renderRecent(conversations) {
   const encoded = JSON.stringify(conversations);
-  if (ui.recent.dataset.contents === encoded) return;
+  if (ui.recent.dataset.contents === encoded) return false;
   ui.recent.dataset.contents = encoded;
   ui.recent.replaceChildren();
   if (!conversations.length) {
@@ -491,6 +512,7 @@ function renderRecent(conversations) {
     button.addEventListener("click", () => attach(conversation.id));
     ui.recent.append(button);
   }
+  return true;
 }
 
 async function attach(conversationId) {
@@ -671,7 +693,7 @@ function renderWhatsappPairing(body, status) {
     copy.type = "button";
     copy.textContent = "Copy code";
     copy.addEventListener("click", () =>
-      copyWhatsappCode(status.qr_raw || "", copy),
+      copyText(status.qr_raw || "", copy, "Copy code"),
     );
     const row = document.createElement("div");
     row.className = "wa-row";
@@ -725,11 +747,11 @@ function tickWhatsappCountdown(expiresAt) {
       : "Code expired. Regenerate to keep pairing.";
 }
 
-function copyWhatsappCode(text, button) {
+function copyText(text, button, label) {
   const done = () => {
     button.textContent = "Copied";
     setTimeout(() => {
-      button.textContent = "Copy code";
+      button.textContent = label;
     }, 1500);
   };
   if (navigator.clipboard?.writeText)
@@ -740,6 +762,7 @@ function copyWhatsappCode(text, button) {
 }
 
 function fallbackCopy(text, done) {
+  const focused = document.activeElement;
   const area = document.createElement("textarea");
   area.value = text;
   area.style.position = "fixed";
@@ -751,6 +774,7 @@ function fallbackCopy(text, done) {
     done();
   } catch {}
   area.remove();
+  focused?.focus({ preventScroll: true });
 }
 
 function renderWhatsappConnected(body, status) {
@@ -2082,6 +2106,483 @@ function activityMedia(media) {
   return node;
 }
 
+// The Telegram panel. Names of people and groups are chosen by strangers, so
+// they reach the page through textContent only, with invisible and
+// direction-changing characters made visible.
+//
+// Rendering replaces the panel. Controls carry a key, and focus moves to the
+// control with the same key afterwards, or a keyboard user would start over at
+// the top of the page after every press.
+function applyTelegramStatus(status) {
+  state.telegram = status;
+  if (status.state !== "connected" && !status.retrying) state.tgLink = null;
+  if (!status.manageable) {
+    state.tgUsers = null;
+    state.tgChats = null;
+  }
+  renderTelegramUnlessEditing();
+  refreshTelegram();
+}
+
+// People and chats, read again once if they change while being read.
+async function refreshTelegram() {
+  if (!state.connected || !state.telegram?.manageable) return;
+  if (state.tgLoading) {
+    state.tgReload = true;
+    return;
+  }
+  state.tgLoading = true;
+  try {
+    do {
+      state.tgReload = false;
+      const [{ users }, { chats }] = await Promise.all([
+        request("telegram_users"),
+        request("telegram_chats"),
+      ]);
+      receiveTelegramUsers(users);
+      state.tgChats = chats;
+    } while (state.tgReload);
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    state.tgLoading = false;
+  }
+  renderTelegramUnlessEditing();
+}
+
+// A new enrollment means the link was used, so it stops being shown.
+function receiveTelegramUsers(users) {
+  const key = (user) => `${user.id}:${user.added}`;
+  const before = new Set((state.tgUsers || []).map(key));
+  const joined = users.filter((user) => !before.has(key(user)));
+  if (state.tgUsers && state.tgLink && joined.length) {
+    state.tgLink = null;
+    state.tgNote = `Added ${activityText(joined[0].label)}.`;
+  }
+  state.tgUsers = users;
+}
+
+// Replacing an open picker would close it, so updates wait until it is left.
+function telegramEditing() {
+  const active = document.activeElement;
+  return (
+    !!active &&
+    active.tagName === "SELECT" &&
+    ui["telegram-body"].contains(active)
+  );
+}
+
+function renderTelegramUnlessEditing() {
+  if (telegramEditing()) state.tgRenderPending = true;
+  else renderTelegram();
+}
+
+// Later than the event: leaving by clicking a button must not replace that
+// button before the click lands.
+function settleTelegram() {
+  setTimeout(() => {
+    if (state.tgRenderPending && !telegramEditing()) renderTelegram();
+  }, 500);
+}
+
+function telegramText(tag, text, className = "") {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+// Not disabled while busy, which would drop its focus; busy() ignores repeats.
+function telegramButton(key, label, action, className = "") {
+  const button = telegramText("button", label, className);
+  button.type = "button";
+  button.dataset.key = key;
+  button.disabled = !state.connected;
+  button.addEventListener("click", () => busy(`tg-${key}`, action));
+  return button;
+}
+
+// Without busy(), whose rendering would replace the button that says "Copied".
+function telegramCopy(key, label, text) {
+  const button = telegramText("button", label);
+  button.type = "button";
+  button.dataset.key = key;
+  button.addEventListener("click", () => copyText(text, button, label));
+  return button;
+}
+
+function renderTelegram() {
+  state.tgRenderPending = false;
+  clearInterval(state.tgTimer);
+  state.tgTimer = null;
+  if (state.tgLink && state.tgLink.until <= Date.now()) {
+    state.tgLink = null;
+    state.tgNote = "The link expired.";
+  }
+  const status = state.telegram;
+  ui.telegram.hidden = !status;
+  if (!status) return;
+  const body = ui["telegram-body"];
+  const active = document.activeElement;
+  const focused = active && body.contains(active) ? active.dataset.key : null;
+  const text = telegramState(status);
+  // Unchanged text is left alone, or a screen reader would repeat it.
+  if (ui["telegram-state"].textContent !== text)
+    ui["telegram-state"].textContent = text;
+  body.replaceChildren(...telegramContent(status));
+  if (focused) {
+    const controls = [...body.querySelectorAll("[data-key]")];
+    const next =
+      controls.find((node) => node.dataset.key === focused) ||
+      controls.find((node) => node.dataset.key === "enroll") ||
+      controls[0];
+    next?.focus({ preventScroll: true });
+  }
+}
+
+function telegramState(status) {
+  switch (status.state) {
+    case "disabled":
+      return "The Telegram bridge is disabled. Set enabled = true under [telegram] in mobile-chat.toml and restart Chan.";
+    case "locked":
+      return "Another Chan home on this machine holds the Telegram bridge lock.";
+    case "no_token":
+      return "No bot yet.";
+    case "connecting":
+      return "Connecting to Telegram...";
+    case "connected":
+      return `Connected as @${activityText(status.username)}.`;
+    case "stopped":
+      return "The Telegram bridge has stopped.";
+    case "error":
+      return `${status.retrying ? "Telegram has a problem and is being retried" : "Telegram has stopped with an error"}: ${activityText(status.detail)}`;
+    default:
+      return `Telegram: ${activityText(status.state)}`;
+  }
+}
+
+// Text in a status that the panel has no other place for. Showing it beats
+// hiding a problem this version does not know about.
+function telegramExtra(status) {
+  const known = [
+    "type",
+    "state",
+    "username",
+    "bot_id",
+    "previous_bot_id",
+    "manageable",
+    "token_file",
+    "retrying",
+  ];
+  if (status.state === "error") known.push("detail");
+  return Object.entries(status)
+    .filter(
+      ([key, value]) =>
+        !known.includes(key) && value !== null && value !== false && value !== "",
+    )
+    .map(([key, value]) => {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      const name = key.replaceAll("_", " ");
+      return telegramText(
+        "p",
+        `${activityText(name)}: ${activityText(text)}`,
+        "wa-warning",
+      );
+    });
+}
+
+function telegramContent(status) {
+  const nodes = telegramExtra(status);
+  if (status.state === "disabled" || status.state === "locked") return nodes;
+  if (status.state === "no_token") return [...nodes, ...telegramSetup(status)];
+  if (status.state === "error" && !status.retrying)
+    nodes.push(
+      telegramText(
+        "p",
+        "Restart Chan once it is fixed. If the token is wrong, get it from @BotFather again and replace it with this command:",
+        "muted",
+      ),
+      telegramText(
+        "code",
+        telegramTokenCommand(status.token_file),
+        "tg-command",
+      ),
+    );
+  if (typeof status.previous_bot_id === "number") {
+    const box = document.createElement("div");
+    box.className = "tg-box";
+    box.append(
+      telegramText(
+        "p",
+        `This is a different bot. The people and chats below were set up with bot ${status.previous_bot_id} and now work with bot ${status.bot_id}. If you did not change the token, find out who did.`,
+        "wa-warning",
+      ),
+      telegramButton("acknowledge", "I changed the bot", async () => {
+        applyTelegramStatus(
+          await request("telegram_acknowledge_bot", { bot_id: status.bot_id }),
+        );
+      }),
+    );
+    nodes.push(box);
+  }
+  nodes.push(
+    telegramText(
+      "p",
+      "Chats with a bot are not end-to-end encrypted: Telegram can read them.",
+      "muted",
+    ),
+  );
+  if (status.manageable) nodes.push(telegramPeople(status), telegramChats(status));
+  return nodes;
+}
+
+function telegramSetup(status) {
+  const steps = document.createElement("ol");
+  const create = document.createElement("li");
+  create.textContent =
+    "In Telegram, message @BotFather, send /newbot, and follow it to get a bot token. The token is a password for the bot.";
+  const store = document.createElement("li");
+  store.append(
+    telegramText(
+      "span",
+      "On the computer that runs Chan, run this command and paste the token when asked. It stays off the screen and out of your shell history.",
+    ),
+    telegramText("code", telegramTokenCommand(status.token_file), "tg-command"),
+  );
+  const restart = document.createElement("li");
+  restart.textContent = "Restart Chan.";
+  steps.append(create, store, restart);
+  const copy = telegramCopy(
+    "copy-command",
+    "Copy command",
+    telegramTokenCommand(status.token_file),
+  );
+  return [steps, copy];
+}
+
+// Removed first, because an existing file would keep its own mode.
+function telegramTokenCommand(file) {
+  const quoted = `'${String(file).replaceAll("'", "'\\''")}'`;
+  return `bash -c 'umask 077; read -rsp "Bot token: " t && rm -f "$1" && printf "%s\\n" "$t" > "$1"' bash ${quoted}`;
+}
+
+function telegramPeople(status) {
+  const section = document.createElement("section");
+  section.append(
+    telegramText("h3", "People", "wa-subtitle"),
+    telegramText(
+      "p",
+      "These people can drive your agents through the bot. They chose their own names, so a name proves nothing.",
+      "muted",
+    ),
+  );
+  if (state.tgUsers === null) {
+    section.append(telegramText("p", "Loading people...", "muted"));
+  } else if (!state.tgUsers.length) {
+    section.append(telegramText("p", "Nobody is allowed yet.", "muted"));
+  } else {
+    for (const user of state.tgUsers) section.append(telegramPerson(user));
+  }
+  if (state.tgLink) section.append(telegramLink(state.tgLink));
+  else if (state.tgNote) section.append(telegramText("p", state.tgNote, "muted"));
+  if (status.state === "connected")
+    section.append(
+      telegramButton(
+        "enroll",
+        state.tgLink ? "Make a new link" : "Add a person",
+        async () => {
+          const link = await request("telegram_enroll");
+          state.tgNote = "";
+          state.tgLink = {
+            url: link.url,
+            until: Date.now() + link.expires_in * 1000,
+          };
+        },
+        state.tgLink ? "" : "primary",
+      ),
+    );
+  return section;
+}
+
+function telegramPerson(user) {
+  const row = document.createElement("div");
+  row.className = "wa-allow-row";
+  const label = activityText(user.label) || "Unnamed";
+  const who = telegramText("span", label, "tg-person");
+  const added = new Date(user.added * 1000).toLocaleDateString();
+  who.append(telegramText("small", `ID ${user.id} · added ${added}`));
+  const remove = telegramButton(`remove-${user.id}`, "Remove", async () => {
+    const result = await request("telegram_remove_user", { user_id: user.id });
+    state.tgUsers = result.users;
+    await refreshTelegram();
+  });
+  remove.setAttribute("aria-label", `Remove ${label}, ID ${user.id}`);
+  row.append(who, remove);
+  return row;
+}
+
+function telegramLink(link) {
+  const box = document.createElement("div");
+  box.className = "tg-box";
+  const anchor = telegramText("a", link.url, "tg-link");
+  anchor.href = link.url;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  anchor.dataset.key = "link";
+  const countdown = telegramText("p", "", "muted");
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((link.until - Date.now()) / 1000));
+    const seconds = String(left % 60).padStart(2, "0");
+    countdown.textContent = `Works once, for ${Math.floor(left / 60)}:${seconds} more.`;
+    return left;
+  };
+  const actions = document.createElement("div");
+  actions.className = "tg-actions";
+  actions.append(
+    telegramCopy("copy-link", "Copy link", link.url),
+    telegramButton("cancel", "Cancel link", async () => {
+      await request("telegram_cancel_enroll");
+      state.tgLink = null;
+      state.tgNote = "The link was cancelled.";
+    }),
+  );
+  box.append(
+    telegramText(
+      "p",
+      "Send this link to the person, or open it yourself on your phone, and press Start. Whoever does so first can drive your agents, so treat it as a password.",
+    ),
+    anchor,
+    countdown,
+    actions,
+  );
+  tick();
+  state.tgTimer = setInterval(() => {
+    if (tick() === 0) renderTelegramUnlessEditing();
+  }, 1000);
+  return box;
+}
+
+function telegramChats(status) {
+  const section = document.createElement("section");
+  section.append(telegramText("h3", "Chats", "wa-subtitle"));
+  if (state.tgChats === null) {
+    section.append(telegramText("p", "Loading chats...", "muted"));
+    return section;
+  }
+  // The chat of someone who was removed can only be opened by adding them.
+  const chats = state.tgChats.filter(
+    (chat) =>
+      chat.kind !== "dm" ||
+      chat.enabled ||
+      !state.tgUsers ||
+      state.tgUsers.some((user) => user.id === chat.id),
+  );
+  const command = status.username
+    ? `/agent@${activityText(status.username)}`
+    : "/agent";
+  section.append(
+    telegramText(
+      "p",
+      `Add the bot to a group and send ${command} there to list it here. In a group only the people above can use it.`,
+      "muted",
+    ),
+  );
+  for (const chat of chats) section.append(telegramChat(chat));
+  return section;
+}
+
+function telegramChat(chat) {
+  const group = chat.kind !== "dm";
+  const title = activityText(chat.name) || (group ? "Group" : "Private chat");
+  const row = document.createElement("div");
+  row.className = "wa-chat";
+  const head = document.createElement("div");
+  head.className = "wa-chat-head";
+  const last = chat.last_seen
+    ? new Date(chat.last_seen * 1000).toLocaleDateString()
+    : "never";
+  head.append(
+    telegramText("strong", title),
+    telegramText(
+      "small",
+      `${group ? "Group" : "Private chat"} · ID ${chat.id} · last seen ${last}`,
+    ),
+  );
+  const controls = document.createElement("div");
+  controls.className = "wa-chat-controls";
+  const enable = telegramButton(`enable-${chat.id}`, "Enable", async () => {
+    await request("telegram_set_chat", {
+      chat_id: chat.id,
+      enabled: !chat.enabled,
+    });
+    await refreshTelegram();
+  });
+  enable.setAttribute("aria-pressed", String(!!chat.enabled));
+  enable.setAttribute("aria-label", `Enable ${title}, ID ${chat.id}`);
+  controls.append(enable, telegramBinding(chat, title));
+  row.append(head, controls);
+  if (group) {
+    // Reported for groups that are not set up yet, where it helps to decide.
+    const speaker = chat.allowed_speaker;
+    if (speaker || !chat.enabled)
+      row.append(
+        telegramText(
+          "p",
+          speaker
+            ? `Allowed person seen here: ${activityText(speaker.label) || "Unnamed"} (ID ${speaker.id}).`
+            : "No allowed person seen here.",
+          "muted",
+        ),
+      );
+    row.append(
+      telegramText(
+        "p",
+        "Anyone can add the bot to a group with a copied name. Check the ID before you enable or bind it. Everyone in a bound group sees what the agent says in that conversation.",
+        "wa-warning",
+      ),
+    );
+  }
+  return row;
+}
+
+function telegramBinding(chat, title) {
+  const select = document.createElement("select");
+  select.dataset.key = `bind-${chat.id}`;
+  select.setAttribute("aria-label", `Conversation for ${title}, ID ${chat.id}`);
+  const option = (value, label) => {
+    const node = telegramText("option", label);
+    node.value = value;
+    select.append(node);
+    return node;
+  };
+  option("", "Not bound");
+  const conversations = state.snapshot?.conversations || [];
+  for (const conversation of conversations)
+    option(conversation.id, conversation.title);
+  let current = chat.conversation || "";
+  if (current && !conversations.some(({ id }) => id === current))
+    option(current, `Unknown (${current})`);
+  if (chat.bound_elsewhere) {
+    current = "elsewhere";
+    // Shown, but not something to choose.
+    option(current, "Bound in another workspace").disabled = true;
+  }
+  select.value = current;
+  select.disabled = !state.connected || !chat.enabled;
+  select.addEventListener("change", () =>
+    busy(`tg-bind-${chat.id}`, async () => {
+      if (select.value)
+        await request("telegram_bind", {
+          chat_id: chat.id,
+          conversation_id: select.value,
+        });
+      else await request("telegram_unbind", { chat_id: chat.id });
+      await refreshTelegram();
+    }),
+  );
+  return select;
+}
+
 function renderEntries() {
   let cursor = ui.messages.firstElementChild;
   for (const entry of state.entries.values()) {
@@ -2378,6 +2879,7 @@ async function busy(key, action) {
   state.busy.add(key);
   renderHeader();
   renderWhatsapp();
+  renderTelegram();
   if (state.conversation) renderEntries();
   try {
     notice();
@@ -2388,6 +2890,7 @@ async function busy(key, action) {
     state.busy.delete(key);
     renderHeader();
     renderWhatsapp();
+    renderTelegram();
     if (state.conversation) renderEntries();
   }
 }
@@ -2402,6 +2905,7 @@ async function flushView() {
 }
 
 document.addEventListener("visibilitychange", syncWhatsappActivity);
+ui["telegram-body"].addEventListener("focusout", settleTelegram);
 ui.agent.addEventListener("change", renderModels);
 ui["retry-models"].addEventListener("click", () => {
   state.catalogs.delete(`${state.context?.window_id}:${ui.agent.value}`);

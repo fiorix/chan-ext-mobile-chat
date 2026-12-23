@@ -254,10 +254,12 @@ summary::-webkit-details-marker {
 #restore-note {
   margin: 0 0 20px;
 }
-.whatsapp {
+.whatsapp,
+.telegram {
   margin-top: 28px;
 }
-#whatsapp-title {
+#whatsapp-title,
+#telegram-title {
   margin-bottom: 12px;
 }
 .wa-subtitle {
@@ -611,8 +613,58 @@ summary::-webkit-details-marker {
   background: var(--accent);
   filter: brightness(0.95);
 }
-.whatsapp .muted {
+.whatsapp .muted,
+.telegram .muted {
   margin: 4px 0;
+}
+#telegram-state {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.telegram ol {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+.telegram li {
+  margin-bottom: 8px;
+}
+.tg-command,
+.tg-link {
+  display: block;
+  margin: 8px 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--field);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tg-link {
+  color: var(--accent);
+}
+.tg-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.tg-box {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  margin: 8px 0;
+}
+.tg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tg-person {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tg-person small {
+  display: block;
+  color: var(--muted);
 }
 .notice,
 .detail {
