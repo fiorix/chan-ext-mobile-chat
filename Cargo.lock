@@ -1924,6 +1924,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "telegram-bridge"
+version = "0.5.0"
+dependencies = [
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

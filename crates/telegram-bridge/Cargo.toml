@@ -1,0 +1,20 @@
+[package]
+name = "telegram-bridge"
+description = "Telegram Bot API client and Markdown renderer for the Mobile Chat extension."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true
