@@ -18,6 +18,7 @@ const PANEL = [
   "receiveTelegramUsers",
   "telegramEditing",
   "renderTelegramUnlessEditing",
+  "settingsWarning",
   "telegramText",
   "telegramFocus",
   "telegramButton",
@@ -391,8 +392,19 @@ test("on Windows it names the file instead of a shell command", async () => {
   }
 });
 
-const REPLAYED = ["message", "telegram_users", "telegram_chats", "whatsapp_enable"];
+const REPLAYED = [
+  "send",
+  "telegram_users",
+  "telegram_chats",
+  "whatsapp_chats",
+  "whatsapp_allowlist",
+];
 const DROPPED = [
+  "whatsapp_allow",
+  "whatsapp_trust_sender",
+  "whatsapp_set_chat",
+  "whatsapp_pair",
+  "whatsapp_unpair",
   "telegram_set_chat",
   "telegram_bind",
   "telegram_unbind",
@@ -441,8 +453,11 @@ test("a change cut off by a lost connection is reported, not sent again", async 
   sockets[0].listeners.close();
   await settled();
   assert.deepEqual(Object.keys(failures), DROPPED);
-  for (const message of Object.values(failures))
-    assert.match(message, /before this was confirmed/);
+  for (const [op, message] of Object.entries(failures)) {
+    const panel = op.startsWith("whatsapp") ? "WhatsApp" : "Telegram";
+    assert.ok(message.includes("before this was confirmed"), op);
+    assert.ok(message.includes(`${panel} panel`), message);
+  }
 
   connect();
   sockets[1].listeners.open();

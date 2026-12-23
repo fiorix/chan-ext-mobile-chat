@@ -236,9 +236,8 @@ function connect() {
     state.waActivity.held = null;
     for (const [key, pending] of state.pending) {
       // A watch request belongs to this socket's feed, and replaying one on
-      // the next socket would subscribe it behind the view's back. A trust
-      // decision is the operator's to repeat, never something to resend, and
-      // so is an enrollment link.
+      // the next socket would subscribe it behind the view's back. An
+      // enrollment link is the operator's to ask for again.
       if (
         [
           "hello",
@@ -247,7 +246,6 @@ function connect() {
           "models",
           "whatsapp_watch",
           "whatsapp_watch_backfill",
-          "whatsapp_trust_sender",
           "telegram_enroll",
           "telegram_acknowledge_bot",
         ].includes(pending.payload.op)
@@ -259,19 +257,30 @@ function connect() {
       }
       // Sent again by a phone that wakes up later, these would undo what was
       // decided in the meantime. The lists are read again after reconnecting.
-      if (
-        [
+      const changes = {
+        Telegram: [
           "telegram_set_chat",
           "telegram_bind",
           "telegram_unbind",
           "telegram_remove_user",
           "telegram_cancel_enroll",
-        ].includes(pending.payload.op)
-      ) {
+        ],
+        WhatsApp: [
+          "whatsapp_allow",
+          "whatsapp_trust_sender",
+          "whatsapp_set_chat",
+          "whatsapp_pair",
+          "whatsapp_unpair",
+        ],
+      };
+      const panel = Object.keys(changes).find((name) =>
+        changes[name].includes(pending.payload.op),
+      );
+      if (panel) {
         state.pending.delete(key);
         pending.reject(
           new Error(
-            "Connection lost before this was confirmed. Check the Telegram panel after reconnecting.",
+            `Connection lost before this was confirmed. Check the ${panel} panel after reconnecting.`,
           ),
         );
       }
@@ -679,8 +688,17 @@ function renderWhatsapp() {
     body.append(note);
     return;
   }
+  if (status.settings_error) body.append(settingsWarning(status.settings_error));
   if (whatsappLinked(status)) renderWhatsappConnected(body, status);
   else renderWhatsappPairing(body, status);
+}
+
+// For either bridge.
+function settingsWarning(error) {
+  const warning = document.createElement("p");
+  warning.className = "wa-warning";
+  warning.textContent = `The bridge cannot use its settings.json, so it refuses commands and saves and sends nothing until you fix it: ${activityText(error)}`;
+  return warning;
 }
 
 function renderWhatsappPairing(body, status) {
@@ -2344,14 +2362,7 @@ function telegramContent(status) {
       ),
       ...telegramStore(status),
     );
-  if (status.settings_error)
-    nodes.push(
-      telegramText(
-        "p",
-        `The bridge cannot use its settings.json, so it refuses commands and saves and sends nothing until you fix it: ${activityText(status.settings_error)}`,
-        "wa-warning",
-      ),
-    );
+  if (status.settings_error) nodes.push(settingsWarning(status.settings_error));
   if (typeof status.previous_bot_id === "number") {
     const box = document.createElement("div");
     box.className = "tg-box";

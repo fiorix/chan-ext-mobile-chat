@@ -16,6 +16,7 @@ const PANEL = [
   "whatsappEditing",
   "whatsappLinked",
   "renderWhatsapp",
+  "settingsWarning",
   "renderWhatsappPairing",
   "renderWhatsappConnected",
   "whatsappChatsNode",
@@ -442,6 +443,43 @@ test("the activity view never builds markup from event data", () => {
   const block = source.slice(start, end);
   for (const sink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"])
     assert.ok(!block.includes(sink), sink);
+});
+
+test("a settings file that cannot be used is reported in every live state", () => {
+  const { apply, body } = load();
+  const settings_error = "expected value\u202e at line 1";
+  for (const state of ["connected", "reconnecting", "unpaired", "unlinked"]) {
+    apply({ ...account, state, settings_error });
+    assert.match(body.text, /refuses commands .*: expected value\[U\+202E\] at/);
+    apply({ ...account, state, settings_error: null });
+    assert.doesNotMatch(body.text, /settings\.json/);
+  }
+});
+
+test("the status after a reconnect reads the chats and the allowlist again", async () => {
+  const requests = [];
+  const state = { connected: true, whatsapp: null, waChats: [], waAllow: ["1"] };
+  const answers = {
+    whatsapp_chats: { chats: [{ jid: "1@g.us" }] },
+    whatsapp_allowlist: { allow: [] },
+  };
+  const names = [
+    "applyWhatsappStatus",
+    "whatsappLinked",
+    "refreshWhatsappData",
+    "refreshWhatsappChats",
+    "refreshWhatsappAllow",
+  ];
+  const none = () => {};
+  const apply = new Function(
+    "state", "request", "notice", "syncWhatsappPoll", "renderWhatsapp", "renderWhatsappUnlessEditing",
+    `${names.map(extract).join("\n")}\nreturn applyWhatsappStatus;`,
+  )(state, async (op) => (requests.push(op), answers[op]), none, none, none, none);
+  apply({ ...account, state: "connected" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, ["whatsapp_chats", "whatsapp_allowlist"]);
+  assert.deepEqual(state.waChats, answers.whatsapp_chats.chats);
+  assert.deepEqual(state.waAllow, []);
 });
 
 test("watch and trust requests are rejected when the socket closes, never replayed", () => {
