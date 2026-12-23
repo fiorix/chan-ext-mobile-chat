@@ -20,6 +20,12 @@ pub trait Transport: 'static {
     /// goes out as. Must be deterministic: a retry renders again and resumes
     /// at the first message not yet sent.
     fn render(entry: &EntryView) -> Rendered;
+
+    /// What the chat log keeps for a rendered message that was sent. Override
+    /// it when the wire format is not something to read, such as HTML.
+    fn log_text(chunk: &str) -> String {
+        chunk.to_string()
+    }
 }
 
 /// An entry rendered for sending.

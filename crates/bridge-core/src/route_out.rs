@@ -415,8 +415,14 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
             };
             match self.sink.send_rendered(&chat, message).await {
                 Ok(id) => {
-                    self.log_sent(binding.jid, binding.conversation, &entry.id, &id, chunk)
-                        .await;
+                    self.log_sent(
+                        binding.jid,
+                        binding.conversation,
+                        &entry.id,
+                        &id,
+                        &T::log_text(chunk),
+                    )
+                    .await;
                     self.note(
                         binding,
                         &entry.id,
@@ -715,6 +721,16 @@ struct RunningForwarder {
     conversation: String,
     epoch: u64,
     task: JoinHandle<()>,
+}
+
+/// Dropping a `JoinHandle` detaches its task, so without this a stopped bridge
+/// would keep forwarding.
+impl<T: Transport, S: Sink> Drop for ForwarderSet<T, S> {
+    fn drop(&mut self) {
+        for running in self.running.values() {
+            running.task.abort();
+        }
+    }
 }
 
 impl<T: Transport, S: Sink + 'static> ForwarderSet<T, S> {
@@ -2435,6 +2451,24 @@ mod tests {
         fixture.settings.lock().await.clear_binding(JID).unwrap();
         set.sync().await.unwrap();
         assert_eq!(set.running_len(), 0, "an unbound chat loses its forwarder");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_set_ends_its_forwarders() {
+        let fixture = fixture(true);
+        let idle = Arc::strong_count(&fixture.sink);
+        let mut set = ForwarderSet::new(
+            fixture.settings.clone(),
+            fixture.chats.clone(),
+            fixture.sink.clone(),
+            fixture.host.clone(),
+            true,
+        );
+        set.sync().await.unwrap();
+        assert_eq!(set.running_len(), 1);
+        drop(set);
+        // Each forwarder holds the sink.
+        wait_for(|| Arc::strong_count(&fixture.sink) == idle).await;
     }
 
     /// The question entry id and options a message carried.
