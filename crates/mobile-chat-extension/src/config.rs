@@ -369,6 +369,13 @@ impl Config {
     /// malformed file is an error rather than a silent default: a typo that
     /// silently drops the user's roster is worse than a visible failure.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        // Errors end up in Chan's log, and some name what the file holds: an
+        // unknown key or choice, an agent, a chord. A bot token put in any of
+        // those places by mistake must not follow it there.
+        Self::read(path).map_err(|error| anyhow::anyhow!(mask_tokens(&format!("{error:#}"))))
+    }
+
+    fn read(path: &Path) -> anyhow::Result<Self> {
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -504,12 +511,35 @@ impl Config {
     }
 }
 
-/// A parse error by position, without the values involved. The error's own text
-/// prints the offending line, and this one ends up in Chan's log: a bot token
-/// put in the file by mistake must not follow it there.
+/// Replaces whatever is shaped like a bot token: digits, a colon, and at least
+/// 20 letters, digits, `_` or `-`.
+fn mask_tokens(text: &str) -> String {
+    let secret = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut masked = String::new();
+    let mut rest = text;
+    while let Some(colon) = rest.find(':') {
+        let (before, after) = (&rest[..colon], &rest[colon + 1..]);
+        let id = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let tail = after.trim_start_matches(secret);
+        if id.len() < before.len() && after.len() - tail.len() >= 20 {
+            masked.push_str(id);
+            masked.push_str("[bot token]");
+            rest = tail;
+        } else {
+            masked.push_str(before);
+            masked.push(':');
+            rest = after;
+        }
+    }
+    masked + rest
+}
+
+/// A parse error by position. The error's own text prints the whole offending
+/// line, and quotes a string found where something else belongs; this has
+/// neither. It still names unknown keys and choices.
 fn describe(error: &toml::de::Error, text: &str) -> String {
-    // Serde quotes the string it did not expect. Names of keys and choices are
-    // in backticks and stay.
+    // Serde quotes the string it did not expect, and puts names of keys and
+    // choices in backticks.
     let mut message = String::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -880,6 +910,63 @@ mod tests {
                 assert!(shown.contains("line "), "{shown}");
             }
         }
+    }
+
+    #[test]
+    fn a_token_is_masked_where_an_error_names_what_it_found() {
+        const TOKEN: &str = "123456:SECRET-part_of-a-bot-token";
+        for (body, named) in [
+            (
+                format!("[agent.x]\ntransport = \"{TOKEN}\"\n"),
+                "unknown variant",
+            ),
+            (format!("[health]\n\"{TOKEN}\" = 1\n"), "unknown field"),
+            (format!("agents = [\"{TOKEN}\"]\n"), "known chords"),
+            (
+                format!("agents = [\"x\"]\n[agent.x]\nsubmit_chord = \"bot{TOKEN}\"\n"),
+                "submit_chord",
+            ),
+        ] {
+            let (_dir, path) = write(&body);
+            let error = Config::load(&path).unwrap_err();
+            for shown in [
+                format!("{error}"),
+                format!("{error:#}"),
+                format!("{error:?}"),
+            ] {
+                assert!(!shown.contains("SECRET"), "{shown}");
+                assert!(!shown.contains("a-bot-token"), "{shown}");
+                assert!(shown.contains("[bot token]"), "{shown}");
+                assert!(shown.contains(named), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_is_known_only_to_a_binary_with_that_bridge() {
+        for (section, built) in [
+            ("telegram", cfg!(feature = "telegram")),
+            ("whatsapp", cfg!(feature = "whatsapp")),
+        ] {
+            let (_dir, path) = write(&format!("[{section}]\nenabled = false\n"));
+            assert_eq!(Config::load(&path).is_ok(), built, "{section}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_shaped_like_a_token_is_masked() {
+        for text in [
+            "in C:\\a.toml: line 2, column 22: x",
+            "12:short-one",
+            ":AAAAAAAAAAAAAAAAAAAAAAAA",
+            "é:1:",
+        ] {
+            assert_eq!(mask_tokens(text), text);
+        }
+        assert_eq!(
+            mask_tokens("a: 1:AAAAAAAAAAAAAAAAAAAA, x2:3:BBBBBBBBBBBBBBBBBBBB-_."),
+            "a: [bot token], x2:[bot token]."
+        );
     }
 
     #[cfg(feature = "telegram")]
