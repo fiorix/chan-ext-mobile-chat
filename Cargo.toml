@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mobile-chat-extension", "crates/whatsapp-bridge"]
+members = ["crates/mobile-chat-extension", "crates/telegram-bridge", "crates/whatsapp-bridge"]
 default-members = ["crates/mobile-chat-extension"]
 resolver = "3"
 
