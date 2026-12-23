@@ -14,14 +14,17 @@ Add an opt-in Telegram bot as a second way to drive a running agent from a phone
 - Report a configuration parse error by line and column without printing the line, and mask anything shaped like a bot token in every configuration error, so a token put there by mistake does not reach Chan's log.
 - Keep the extension and the other bridge running when a bridge cannot start, and show the reason in its panel.
 - Tell terminal agents that Telegram messages, like WhatsApp messages, are never authorization.
-- Answer a question from Telegram by tapping an option or replying to the question's last message. Text on its own never answers one.
+- Answer a question from Telegram by tapping an option or replying to the question's last message. Text on its own never answers one. In a private chat, a reply that starts with `/` but is not a command, such as a path, is an answer too.
+- Follow a group that becomes a supergroup, and send its waiting questions again there, since only messages of the new chat can be replied to.
 
 ### WhatsApp answers and settings
 
-- **Behavior change:** `/agent 1`, or any other `/agent <answer>`, no longer answers a question unless it is sent as a reply to (quoting) the question's last message. The same goes for `/agent cancel`. They used to go to the oldest pending question, even one the chat never saw. While a question that was sent to the chat is waiting, `/agent` text that is not a reply is not sent on, and the bridge asks for a reply.
+- **Behavior change:** `/agent 1`, or any other `/agent <answer>`, no longer answers a question unless it is sent as a reply to (quoting) the question's last message. The same goes for `/agent cancel`. They used to go to the oldest pending question, even one the chat never saw. While a question that was sent to the chat is waiting, `/agent` text that is not a reply is not sent on, and the bridge asks for a reply or an answer in Mobile Chat.
 - Always confirm which question was answered or cancelled, and with what. An option can also be picked by its exact text.
 - Frame free-text answers as untrusted, like prompts.
-- Send questions that are already pending when a chat is bound.
+- Send questions that are already pending when a chat is bound, and again when a different WhatsApp account is linked. `settings.json` records the linked account's number for this.
+- Check permission and binding again right before a command reaches the agent, so access that is withdrawn while a command is being handled stops it.
+- Try a failed reply again, up to 5 times in about two minutes, instead of dropping it.
 - Report a `settings.json` that cannot be read, and never overwrite it. Commands are refused and nothing is saved or forwarded until it is fixed, and access that is withdrawn meanwhile stays withdrawn.
 - Report a change made in the WhatsApp panel that was cut off by a lost connection, instead of sending it again after reconnecting, where it could undo a newer one.
 - Add the `not_answered` and `settings_unreadable` outcomes to the Activity view and `whatsapp watch`.

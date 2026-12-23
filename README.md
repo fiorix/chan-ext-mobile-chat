@@ -117,7 +117,7 @@ Everything the bridge keeps lives under `<chan-home>/mobile-chat/whatsapp/`, cre
 ```
 lock                       exclusive process lock
 session.db                 linked-device session: device keys, Signal sessions (plus SQLite -wal and -shm)
-settings.json              chat enablement, bindings, allowlist, jid-to-directory index
+settings.json              chat enablement, bindings, allowlist, linked account, jid-to-directory index
 watch.sock                 read-only socket for `whatsapp watch`, mode 0600, while the extension runs
 chats/<slug>-<hash8>/
   meta.json                jid, kind, display name, first_seen, last_seen
@@ -146,7 +146,7 @@ This fails closed. A replayed stanza can make the library contradict the real ho
 
 A message from a non-allowlisted sender in a recorded chat is logged and silently ignored, so the bridge never announces itself to strangers.
 
-Commands parse only for an allowlisted sender in a recorded chat; everything else is logged only.
+Commands parse only for an allowlisted sender in a recorded chat; everything else is logged only. Permission is checked again right before anything is sent to the agent, so access that is withdrawn while a command is being handled stops it.
 
 | Input | Effect |
 |---|---|
@@ -155,15 +155,15 @@ Commands parse only for an allowlisted sender in a recorded chat; everything els
 | `/agent cancel` | Sent as a reply to the last message of a question, cancels it. |
 | `/agent status` or `/agent` with no argument | Reports the bound conversation's title, phase, queue depth, and pending question count. |
 
-Only a reply answers or cancels a question. `/agent 1` or any other `/agent <text>` on its own never does: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks you to reply to the question. If no pending question was fully sent to this chat, `/agent <text>` is an ordinary prompt. A long question takes several messages, and only the last one, which has the instructions, can be replied to. The bridge always confirms which question was answered or cancelled, and with what.
+Only a reply answers or cancels a question. `/agent 1` or any other `/agent <text>` on its own never does: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks you to reply to the question or to answer it in Mobile Chat. If no pending question was fully sent to this chat, `/agent <text>` is an ordinary prompt. A long question takes several messages, and only the last one, which has the instructions, can be replied to. The bridge always confirms which question was answered or cancelled, and with what.
 
 The prefix match is case-insensitive on `/agent`, requires it at the start of the message, and tolerates leading whitespace. Replies about a question are always sent. Other failure paths answer with one auto-reply per chat per 60 seconds, debounced so a loop between the bridge and an agent cannot form: unbound chat, no agent running, a command too old to run, or the unchanged error text of a refused send.
 
 A command older than `command_max_age_secs`, or stamped more than 60 seconds ahead of this machine's clock, is logged but not run, so a queue delivered on reconnect cannot act on stale intent. An allowlisted sender is told which of the two happened through the same debounced auto-reply. Messages are routed in arrival order.
 
-Only messages for recorded chats are queued for routing, up to 1024 messages or 64 MiB. Past that, new messages are dropped rather than held in memory, and the status payload's `inbound_dropped` counts them; the panel shows the count. Routing cannot stall behind WhatsApp: a media download stops after 120 seconds or at `media_max_bytes`, whichever comes first, keeping the message without its attachment, and a reply is abandoned after 15 seconds or at once while the client is disconnected.
+Only messages for recorded chats are queued for routing, up to 1024 messages or 64 MiB. Past that, new messages are dropped rather than held in memory, and the status payload's `inbound_dropped` counts them; the panel shows the count. Routing cannot stall behind WhatsApp: a media download stops after 120 seconds or at `media_max_bytes`, whichever comes first, keeping the message without its attachment, and routing waits at most 2 seconds for a reply to go out. A reply that fails is tried again in the background, up to 5 tries of at most 15 seconds each, with waits of 2, 10, 30 and 60 seconds between them. The bridge gives up earlier when WhatsApp refuses the message or the chat is no longer recorded. At most 32 replies wait to be tried again, further ones get a single try, and none of them survives a restart.
 
-Assistant output routes back into the same chat through one forwarder task per bound conversation. Final replies and approval notices always forward, progress updates forward when `reply_progress` is set, and questions forward as the body with numbered options plus a one-line instruction for answering from the phone. A progress update that becomes the turn's final reply is delivered exactly once: it is sent at that point if it was withheld, and not repeated if the same text already went out. Markdown is rendered to WhatsApp's formatting and chunked at 3500 characters with `(1/3)` markers. The forward cursor and each entry's chunk position persist in `settings.json`, so neither a restart nor a failed send repeats a chunk that was accepted. Failed sends retry after 5 seconds, doubling up to 5 minutes, and new agent output does not shorten the wait. Outages, timeouts, and unclassified errors keep retrying for as long as they last. Only an error that names the request itself, an invalid chat or an explicit server refusal, counts against an entry, and any sign the client was down clears that count. An entry refused 8 times in a row is skipped so it cannot block later replies: the skip goes to the extension log and, for a chat with a log, into `log.jsonl` as a record with `origin` set to `forward_failed`. Binding or rebinding, and a bound chat with no recorded position, start at the conversation's current end, so the backlog is never replayed. The exception is a question that still waits for an answer, which is sent.
+Assistant output routes back into the same chat through one forwarder task per bound conversation. Final replies and approval notices always forward, progress updates forward when `reply_progress` is set, and questions forward as the body with numbered options plus a one-line instruction for answering from the phone. A progress update that becomes the turn's final reply is delivered exactly once: it is sent at that point if it was withheld, and not repeated if the same text already went out. Markdown is rendered to WhatsApp's formatting and chunked at 3500 characters with `(1/3)` markers. The forward cursor and each entry's chunk position persist in `settings.json`, so neither a restart nor a failed send repeats a chunk that was accepted. Failed sends retry after 5 seconds, doubling up to 5 minutes, and new agent output does not shorten the wait. Outages, timeouts, and unclassified errors keep retrying for as long as they last. Only an error that names the request itself, an invalid chat or an explicit server refusal, counts against an entry, and any sign the client was down clears that count. An entry refused 8 times in a row is skipped so it cannot block later replies: the skip goes to the extension log and, for a chat with a log, into `log.jsonl` as a record with `origin` set to `forward_failed`. Binding or rebinding, and a bound chat with no recorded position, start at the conversation's current end, so the backlog is never replayed. The exception is a question that still waits for an answer, which is sent. When a different WhatsApp account is linked, such questions are sent again, since a reply to the earlier account's message does not count. Reconnecting or linking the same account again repeats nothing.
 
 A `settings.json` that cannot be read or parsed is reported and never overwritten. At startup the bridge does not start, and the panel shows the reason. While the bridge runs, the panel shows the reason, commands are refused with an explanation, and nothing is saved or forwarded until the file is fixed. Removing a number from the allowlist then still takes effect at once, and is saved after the repair.
 
@@ -194,16 +194,16 @@ Each message shows its outcomes, correlated by the sequence number of its event.
 |---|---|
 | `ignored` | The chat is not recorded, or the content is not handled. |
 | `logged` | Appended to the chat's log. |
-| `sender_denied`, `unresolved_lid` | Logged; the sender is not allowlisted, or is a LID with no confirmed number. |
+| `sender_denied`, `unresolved_lid` | Logged; the sender is not allowlisted, or was removed while the command was being handled, or is a LID with no confirmed number. |
 | `sender_unverified` | Logged and denied; the library lookup for this LID sender failed, or the number the message states cannot be read. |
 | `identity_changed` | Logged and denied; something contradicts the number's pinned LID. The event names the old and new LID. Use **Trust this sender**, or remove the number from the allowlist and add it again, to accept the change. |
 | `not_command` | Logged; an allowed sender's text without `/agent`. |
 | `stale`, `future_dated` | A command refused for its timestamp. |
 | `duplicate` | Already logged, including the echo of the bridge's own send. |
-| `unbound`, `no_agent` | A command with no bound conversation or no running agent. |
+| `unbound`, `no_agent` | A command with no bound conversation or no running agent, or one whose chat was unbound or bound again while it was being handled. |
 | `dispatched`, `answered`, `cancelled`, `status_replied` | The command took effect. |
 | `nothing_to_cancel` | `/agent cancel` when this chat was sent no question that is still pending. |
-| `not_answered` | An answer or `/agent cancel` that was not sent on, because it was not a reply to the last message of the question that is waiting, or that question is no longer pending. |
+| `not_answered` | An answer or `/agent cancel` that was not sent on, because it was not a reply to the last message of the question that is waiting, because that question is no longer pending, or because the number in it is also the text of another option. |
 | `settings_unreadable` | A command refused because `settings.json` cannot be read. |
 | `queue_dropped` | The routing queue was full; the message was neither logged nor run. |
 | `failed` | A store or host error; the event carries the reason. |
@@ -260,7 +260,11 @@ The token file must be a regular file, and on Unix one that no other user can ac
 | Private chat or group | `/agent status`, `/agent` | The same as `/status`. |
 | Private chat or group | `/agent cancel` | The same as `/cancel`. |
 
-A question is answered only by tapping one of its buttons or by using Telegram's Reply on its last message, and cancelled only by replying to that message with `/cancel`. A question with up to 20 options has a button for each. In a reply, a number or an option's exact text selects that option, and other text is a free-text answer, which reaches the agent framed as untrusted text. Text that is not a reply never answers: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks the person to tap an option or to reply to the question. If no pending question was fully sent to this chat, text is an ordinary prompt. The bridge always confirms which question was answered or cancelled, and with what.
+A question is answered only by tapping one of its buttons or by using Telegram's Reply on its last message, and cancelled only by replying to that message with `/cancel`. A question with up to 20 options has a button for each. In a reply, a number or an option's exact text selects that option, and other text is a free-text answer, which reaches the agent framed as untrusted text. Text that is not a reply never answers: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks the person to tap an option, to reply to the question, or to answer it in Mobile Chat. If no pending question was fully sent to this chat, text is an ordinary prompt. The bridge always confirms which question was answered or cancelled, and with what.
+
+In a private chat, a reply to a question that starts with `/` but is not a command, such as `/etc/nginx/nginx.conf`, is an answer. Anywhere else such text is not sent on, and the bridge explains what it understands. `/start` and commands addressed to another bot are never answers.
+
+When a group becomes a supergroup, its settings and binding move along. Questions that still wait for an answer are sent again there, because the earlier messages can no longer be replied to.
 
 In a group, only `/agent` does anything. Bots have group privacy mode on unless you turn it off with @BotFather, so they may not see plain messages: write `/agent@botname`, which always reaches the bot. In a forum, what the agent says goes to the General topic. The bridge's own answers, such as to `/agent status`, stay in the topic of the message they answer.
 
