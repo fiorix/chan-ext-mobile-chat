@@ -19,6 +19,7 @@ const PANEL = [
   "telegramEditing",
   "renderTelegramUnlessEditing",
   "telegramText",
+  "telegramFocus",
   "telegramButton",
   "telegramCopy",
   "renderTelegram",
@@ -26,12 +27,15 @@ const PANEL = [
   "telegramExtra",
   "telegramContent",
   "telegramSetup",
+  "telegramStore",
   "telegramTokenCommand",
   "telegramPeople",
   "telegramPerson",
   "telegramLink",
   "telegramChats",
   "telegramChat",
+  "telegramChange",
+  "telegramConfirm",
   "telegramBinding",
   "activityHidden",
   "activityEmojiTags",
@@ -83,6 +87,7 @@ function load({ users = [], chats = [] } = {}) {
     tgChats: null,
     tgLink: null,
     tgNote: "",
+    tgConfirm: null,
     tgTimer: null,
     tgLoading: false,
     tgReload: false,
@@ -92,14 +97,17 @@ function load({ users = [], chats = [] } = {}) {
   const requests = [];
   const notices = [];
   const clock = { now: 1_000_000 };
+  let links = 0;
   const timers = new Map();
   const answers = {
     telegram_users: () => ({ users: server.users }),
     telegram_chats: () => ({ chats: server.chats }),
     telegram_enroll: () => ({
       url: "https://t.me/BridgeBot?start=c0de",
+      enrollment_id: `link-${++links}`,
       expires_in: 600,
     }),
+    telegram_cancel_enroll: () => ({ cancelled: true }),
     telegram_remove_user: ({ user_id }) => {
       server.users = server.users.filter((user) => user.id !== user_id);
       return { users: server.users };
@@ -184,7 +192,9 @@ const connected = {
   username: "BridgeBot",
   previous_bot_id: null,
   manageable: true,
+  enrollment_id: null,
   token_file: "/home/a/telegram/token",
+  platform: "unix",
 };
 const idle = (state, extra = {}) => ({
   type: "telegram_status",
@@ -256,7 +266,10 @@ test("a link is counted down, cancelled, and gone once used", async () => {
   panel.tick();
   assert.match(panel.text, /0:59 more/);
   await panel.press("cancel");
-  assert.equal(panel.requests.at(-1).op, "telegram_cancel_enroll");
+  assert.deepEqual(panel.requests.at(-1), {
+    op: "telegram_cancel_enroll",
+    enrollment_id: "link-1",
+  });
   assert.equal(panel.body.key("link"), undefined);
 
   await panel.press("enroll");
@@ -275,6 +288,170 @@ test("a link is counted down, cancelled, and gone once used", async () => {
   await panel.show(idle("stopped"));
   await panel.show(connected);
   assert.equal(panel.body.key("link"), undefined, "it ended with the bot");
+});
+
+test("a link is shown only while the server says it is the live one", async () => {
+  const panel = load();
+  await panel.show(connected);
+  await panel.press("enroll");
+  await panel.show({ ...connected, enrollment_id: "link-1" });
+  assert.ok(panel.body.key("link"), "its own announcement");
+  await panel.show({
+    ...connected,
+    state: "error",
+    detail: "offline",
+    retrying: true,
+    enrollment_id: "link-1",
+  });
+  assert.ok(panel.body.key("link"), "a passing problem does not end it");
+  await panel.show({ ...connected, enrollment_id: "another-tab" });
+  assert.equal(panel.body.key("link"), undefined);
+  assert.equal(panel.body.key("cancel"), undefined);
+  assert.match(panel.text, /newer link replaced/);
+
+  await panel.press("enroll");
+  await panel.show({ ...connected, enrollment_id: null });
+  assert.equal(panel.body.key("link"), undefined);
+  assert.match(panel.text, /no longer works/);
+  panel.server.users = [ana];
+  await panel.refreshTelegram();
+  assert.match(panel.text, /Added Ana/, "even when told after the link ended");
+});
+
+test("undoing another workspace's binding is asked about in place", async () => {
+  const elsewhere = { ...group, bound_elsewhere: true };
+  const panel = load({ users: [ana], chats: [elsewhere] });
+  await panel.show(connected);
+  const changes = () =>
+    panel.requests.filter(({ op }) => !/_(users|chats)$/.test(op));
+  const focused = () => panel.document.activeElement?.dataset.key;
+  const choose = async (value) => {
+    const select = panel.body.key("bind--1001");
+    select.value = value;
+    select.listeners.change();
+    await settled();
+  };
+  await panel.press("enable--1001");
+  assert.match(panel.text, /in another workspace\. Disabling it disconnects/);
+  assert.equal(focused(), "keep--1001");
+  await panel.press("keep--1001");
+  assert.equal(panel.body.key("take--1001"), undefined);
+  assert.equal(focused(), "enable--1001");
+  assert.deepEqual(changes(), [], "nothing is sent until it is confirmed");
+
+  for (const [ask, request] of [
+    [() => panel.press("enable--1001"), { op: "telegram_set_chat", enabled: false }],
+    [() => choose(""), { op: "telegram_unbind" }],
+    [() => choose("c1"), { op: "telegram_bind", conversation_id: "c1" }],
+  ]) {
+    await ask();
+    await panel.press("take--1001");
+    assert.deepEqual(changes().at(-1), {
+      ...request,
+      chat_id: -1001,
+      take_over: true,
+    });
+    assert.equal(panel.body.key("take--1001"), undefined);
+  }
+  assert.equal(changes().length, 3);
+
+  await panel.press("enable--1001");
+  panel.server.chats = [group];
+  await panel.refreshTelegram();
+  assert.equal(panel.body.key("take--1001"), undefined, "no longer in the way");
+  panel.server.chats = [elsewhere];
+  await panel.refreshTelegram();
+  assert.equal(panel.body.key("take--1001"), undefined, "not asked again by itself");
+});
+
+test("the panel says that disabling disconnects", async () => {
+  const panel = load({ users: [ana], chats: [group] });
+  await panel.show(connected);
+  assert.match(panel.text, /Disabling a chat also disconnects it/);
+});
+
+test("on Windows it names the file instead of a shell command", async () => {
+  const windows = { platform: "windows", token_file: "C:\\chan\\telegram\\token" };
+  for (const status of [
+    idle("no_token", windows),
+    idle("error", { ...windows, detail: "bad token", retrying: false }),
+  ]) {
+    const panel = load();
+    await panel.show(status);
+    assert.doesNotMatch(panel.text, /umask|bash|platform/);
+    assert.ok(panel.text.includes(windows.token_file));
+    assert.match(panel.text, /does not check/);
+  }
+});
+
+const REPLAYED = ["message", "telegram_users", "telegram_chats", "whatsapp_enable"];
+const DROPPED = [
+  "telegram_set_chat",
+  "telegram_bind",
+  "telegram_unbind",
+  "telegram_remove_user",
+  "telegram_cancel_enroll",
+];
+
+test("a change cut off by a lost connection is reported, not sent again", async () => {
+  const sockets = [];
+  class WebSocket {
+    listeners = {};
+    sent = [];
+    constructor() {
+      sockets.push(this);
+    }
+    addEventListener(type, listener) {
+      this.listeners[type] = listener;
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text).op);
+    }
+  }
+  const state = {
+    pending: new Map(),
+    waActivity: {},
+    connected: false,
+    retryDelay: 500,
+  };
+  const statuses = [];
+  const none = () => {};
+  let ids = 0;
+  const { connect, request } = new Function(
+    "WebSocket", "state", "id", "setTimeout", "applyTelegramStatus",
+    "controlUrl", "renderHeader", "renderTelegram", "hello", "syncWhatsappActivity",
+    `${extract("request")}\n${extract("connect")}\nreturn { connect, request };`,
+  )(
+    WebSocket, state, () => `r${++ids}`, none, (status) => statuses.push(status),
+    none, none, none, none, none,
+  );
+  connect();
+  sockets[0].listeners.open();
+  await settled();
+  const failures = {};
+  for (const op of [...REPLAYED, ...DROPPED])
+    request(op).catch((error) => (failures[op] = error.message));
+  sockets[0].listeners.close();
+  await settled();
+  assert.deepEqual(Object.keys(failures), DROPPED);
+  for (const message of Object.values(failures))
+    assert.match(message, /before this was confirmed/);
+
+  connect();
+  sockets[1].listeners.open();
+  await settled();
+  assert.deepEqual(sockets[1].sent, REPLAYED);
+  // The status every new socket starts with, which reads the lists again.
+  sockets[1].listeners.message({ data: JSON.stringify(connected) });
+  assert.deepEqual(statuses, [connected]);
+});
+
+test("a status reads the lists again, also after one was cut off", async () => {
+  const panel = load({ users: [ana], chats: [group] });
+  await panel.show(connected);
+  panel.server.chats = [{ ...group, name: "Decided since" }];
+  await panel.show(connected);
+  assert.match(panel.text, /Decided since/);
 });
 
 test("people are listed by id and can be removed", async () => {

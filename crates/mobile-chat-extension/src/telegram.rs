@@ -8,6 +8,7 @@
 //! socket, and a socket learns only that a chat is bound elsewhere, not to
 //! what.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use telegram_bridge::enroll::CODE_LIFETIME_SECS;
 use telegram_bridge::token::TOKEN_FILE;
 use telegram_bridge::{Bot, BotConfig, Status};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 
 use crate::{AppState, Tenant};
 
@@ -32,6 +33,13 @@ pub(crate) struct Telegram {
     token_file: PathBuf,
     /// Why the bot could not start; `bot` is then a disabled stand-in.
     failure: Option<String>,
+    /// Held across every change made from here, so that a check and the change
+    /// it allows, or a link and its id, stay together.
+    changing: Mutex<()>,
+    /// Names the live enrollment link without being a secret, so every socket
+    /// can tell whether a link it shows is still the live one. Changed only
+    /// with `changing` held.
+    enrollment: watch::Sender<Option<String>>,
 }
 
 impl Telegram {
@@ -70,6 +78,8 @@ impl Telegram {
             bot,
             token_file: root.join(TOKEN_FILE),
             failure,
+            changing: Mutex::default(),
+            enrollment: watch::Sender::default(),
         })
     }
 
@@ -86,7 +96,8 @@ impl Telegram {
 
     /// The `telegram_status` payload: the bot's own status, plus
     /// `manageable`, whether its people and chats can be listed and changed,
-    /// and `token_file`.
+    /// `enrollment_id`, the live link's id if there is one, and `token_file`
+    /// and `platform`, for the instructions on storing a token.
     pub(crate) fn status(&self) -> Value {
         self.payload(&self.bot.status())
     }
@@ -106,7 +117,9 @@ impl Telegram {
         let mut payload = json!(status);
         payload["type"] = json!("telegram_status");
         payload["manageable"] = json!(self.bot.changes().is_some());
+        payload["enrollment_id"] = json!(*self.enrollment.borrow());
         payload["token_file"] = json!(self.token_file.display().to_string());
+        payload["platform"] = json!(std::env::consts::FAMILY);
         payload
     }
 
@@ -115,19 +128,107 @@ impl Telegram {
         Feed {
             status: self.bot.subscribe(),
             changes: self.bot.changes(),
+            enrollment: self.enrollment.subscribe(),
             telegram: Arc::clone(self),
         }
     }
 
     /// `telegram_enroll`: the link goes to whoever asked and nowhere else. Its
     /// lifetime is relative because a browser's clock can be off.
-    pub(crate) async fn enroll(&self) -> Result<Value> {
-        let link = self.bot.new_enrollment_link().await?;
-        Ok(json!({"url": link.url, "expires_in": CODE_LIFETIME_SECS}))
+    pub(crate) async fn enroll(self: &Arc<Self>) -> Result<Value> {
+        let _changing = self.changing.lock().await;
+        let changes = self.bot.changes();
+        let issued = async {
+            let link = self.bot.new_enrollment_link().await?;
+            // Read after the link exists: whoever used the one before it must
+            // not look like they used this one.
+            anyhow::Ok((link, people(&self.bot.users().await?)))
+        };
+        let (link, before) = match issued.await {
+            Ok(issued) => issued,
+            Err(error) => {
+                self.drop_link().await;
+                return Err(error);
+            }
+        };
+        let id = crate::model::new_id();
+        self.enrollment.send_replace(Some(id.clone()));
+        tokio::spawn(Arc::clone(self).watch_link(id.clone(), before, changes));
+        Ok(json!({
+            "url": link.url,
+            "enrollment_id": id,
+            "expires_in": CODE_LIFETIME_SECS,
+        }))
     }
 
-    pub(crate) async fn cancel_enroll(&self) -> Result<Value> {
-        Ok(json!({"cancelled": self.bot.cancel_enrollment().await?}))
+    /// `telegram_cancel_enroll`: only the link with this id, so a panel cannot
+    /// end one it is not showing.
+    pub(crate) async fn cancel_enroll(&self, id: &str) -> Result<Value> {
+        Ok(json!({"cancelled": self.end_link(id).await}))
+    }
+
+    /// End the link if it is still the live one. Returns whether that is what
+    /// stopped it from working.
+    async fn end_link(&self, id: &str) -> bool {
+        let _changing = self.changing.lock().await;
+        let live = self.enrollment.borrow().as_deref() == Some(id);
+        live && self.drop_link().await
+    }
+
+    /// Leaves neither a code nor an id. Call with `changing` held.
+    async fn drop_link(&self) -> bool {
+        // An error means the bot is not running, which ended the code.
+        let ended = self.bot.cancel_enrollment().await.unwrap_or(false);
+        self.enrollment.send_replace(None);
+        ended
+    }
+
+    /// Clear a link's id once the link is used, expires, or ends with the bot.
+    ///
+    /// The bot does not say which link someone used. A person saved late could
+    /// have used the one before, so this ends the code as well: a link may have
+    /// to be made again, but never works without being shown as live.
+    async fn watch_link(
+        self: Arc<Self>,
+        id: String,
+        before: HashSet<(i64, i64)>,
+        changes: Option<watch::Receiver<u64>>,
+    ) {
+        let mut current = self.enrollment.subscribe();
+        let mut status = self.bot.subscribe();
+        let replaced = async {
+            let _ = current.wait_for(|now| now.as_ref() != Some(&id)).await;
+        };
+        let stopped = async {
+            let over = |status: &Status| {
+                matches!(
+                    status,
+                    Status::Stopped
+                        | Status::Error {
+                            retrying: false,
+                            ..
+                        }
+                )
+            };
+            let _ = status.wait_for(over).await;
+        };
+        let used = async {
+            let Some(mut changes) = changes else { return };
+            while changes.changed().await.is_ok() {
+                if let Ok(users) = self.bot.users().await
+                    && !people(&users).is_subset(&before)
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = replaced => return,
+            () = stopped => {}
+            () = used => {}
+            () = tokio::time::sleep(Duration::from_secs(CODE_LIFETIME_SECS.unsigned_abs())) => {}
+        }
+        self.end_link(&id).await;
     }
 
     pub(crate) async fn users(&self) -> Result<Value> {
@@ -135,6 +236,7 @@ impl Telegram {
     }
 
     pub(crate) async fn remove_user(&self, user_id: i64) -> Result<Value> {
+        let _changing = self.changing.lock().await;
         self.bot.remove_user(user_id).await?;
         self.users().await
     }
@@ -159,7 +261,32 @@ impl Telegram {
         Ok(json!({"chats": chats}))
     }
 
-    pub(crate) async fn set_chat(&self, chat_id: i64, enabled: bool) -> Result<Value> {
+    /// Refuse to undo another workspace's binding unless the request says to.
+    /// Call with `changing` held until the change is made.
+    async fn check_binding(&self, tenant: &Tenant, chat_id: i64, take_over: bool) -> Result<()> {
+        let elsewhere = self.bot.chats().await?.into_iter().any(|chat| {
+            chat.id == chat_id
+                && chat.conversation.is_some()
+                && chat.owner.as_deref() != Some(tenant.runtime.owner.as_str())
+        });
+        if elsewhere && !take_over {
+            bail!("This chat is bound in another workspace. Confirm in the panel to take it over.");
+        }
+        Ok(())
+    }
+
+    /// `telegram_set_chat`: disabling also unbinds.
+    pub(crate) async fn set_chat(
+        &self,
+        tenant: &Tenant,
+        chat_id: i64,
+        enabled: bool,
+        take_over: bool,
+    ) -> Result<Value> {
+        let _changing = self.changing.lock().await;
+        if !enabled {
+            self.check_binding(tenant, chat_id, take_over).await?;
+        }
         self.bot.set_chat_enabled(chat_id, enabled).await?;
         Ok(json!({"chat_id": chat_id, "enabled": enabled}))
     }
@@ -171,15 +298,25 @@ impl Telegram {
         tenant: &Tenant,
         chat_id: i64,
         conversation: &str,
+        take_over: bool,
     ) -> Result<Value> {
         tenant.get(conversation)?;
+        let _changing = self.changing.lock().await;
+        self.check_binding(tenant, chat_id, take_over).await?;
         self.bot
             .bind_chat(chat_id, &tenant.runtime.owner, conversation)
             .await?;
         Ok(json!({"chat_id": chat_id, "conversation": conversation}))
     }
 
-    pub(crate) async fn unbind(&self, chat_id: i64) -> Result<Value> {
+    pub(crate) async fn unbind(
+        &self,
+        tenant: &Tenant,
+        chat_id: i64,
+        take_over: bool,
+    ) -> Result<Value> {
+        let _changing = self.changing.lock().await;
+        self.check_binding(tenant, chat_id, take_over).await?;
         self.bot.unbind_chat(chat_id).await?;
         Ok(json!({"chat_id": chat_id, "conversation": null}))
     }
@@ -195,17 +332,25 @@ impl Telegram {
     }
 }
 
+/// Each person with when they were enrolled, since someone already listed can
+/// use a link too.
+fn people(users: &[telegram_bridge::AllowedUserInfo]) -> HashSet<(i64, i64)> {
+    users.iter().map(|user| (user.id, user.added)).collect()
+}
+
 /// One control socket's view of the bot: status frames, and a bare
 /// `telegram_changed` when the people or chats should be read again.
 pub(crate) struct Feed {
     telegram: Arc<Telegram>,
     status: watch::Receiver<Status>,
     changes: Option<watch::Receiver<u64>>,
+    enrollment: watch::Receiver<Option<String>>,
 }
 
 impl Feed {
     /// The status now, which [`next`](Self::next) then does not repeat.
     pub(crate) fn current(&mut self) -> Value {
+        self.enrollment.mark_unchanged();
         let status = self.status.borrow_and_update().clone();
         self.telegram.payload(&status)
     }
@@ -220,6 +365,7 @@ impl Feed {
         };
         tokio::select! {
             Ok(()) = self.status.changed() => self.current(),
+            Ok(()) = self.enrollment.changed() => self.current(),
             Ok(()) = changed => json!({"type": "telegram_changed"}),
             else => std::future::pending().await,
         }

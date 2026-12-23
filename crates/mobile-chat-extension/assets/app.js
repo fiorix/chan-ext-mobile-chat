@@ -86,6 +86,7 @@ const state = {
   tgChats: null,
   tgLink: null,
   tgNote: "",
+  tgConfirm: null,
   tgTimer: null,
   tgLoading: false,
   tgReload: false,
@@ -254,6 +255,24 @@ function connect() {
         state.pending.delete(key);
         pending.reject(
           new Error("Connection lost. Please try again after reconnecting."),
+        );
+      }
+      // Sent again by a phone that wakes up later, these would undo what was
+      // decided in the meantime. The lists are read again after reconnecting.
+      if (
+        [
+          "telegram_set_chat",
+          "telegram_bind",
+          "telegram_unbind",
+          "telegram_remove_user",
+          "telegram_cancel_enroll",
+        ].includes(pending.payload.op)
+      ) {
+        state.pending.delete(key);
+        pending.reject(
+          new Error(
+            "Connection lost before this was confirmed. Check the Telegram panel after reconnecting.",
+          ),
         );
       }
     }
@@ -2115,7 +2134,14 @@ function activityMedia(media) {
 // the top of the page after every press.
 function applyTelegramStatus(status) {
   state.telegram = status;
-  if (status.state !== "connected" && !status.retrying) state.tgLink = null;
+  // The server names the one link that works, so one replaced or cancelled
+  // elsewhere, even while this page was offline, stops being shown.
+  if (state.tgLink && state.tgLink.id !== status.enrollment_id) {
+    state.tgLink = null;
+    state.tgNote = status.enrollment_id
+      ? "A newer link replaced this one."
+      : "The link no longer works.";
+  }
   if (!status.manageable) {
     state.tgUsers = null;
     state.tgChats = null;
@@ -2141,6 +2167,8 @@ async function refreshTelegram() {
       ]);
       receiveTelegramUsers(users);
       state.tgChats = chats;
+      const asked = chats.find(({ id }) => id === state.tgConfirm?.chat_id);
+      if (!asked?.bound_elsewhere) state.tgConfirm = null;
     } while (state.tgReload);
   } catch (error) {
     notice(error.message);
@@ -2155,7 +2183,7 @@ function receiveTelegramUsers(users) {
   const key = (user) => `${user.id}:${user.added}`;
   const before = new Set((state.tgUsers || []).map(key));
   const joined = users.filter((user) => !before.has(key(user)));
-  if (state.tgUsers && state.tgLink && joined.length) {
+  if (state.tgUsers && joined.length) {
     state.tgLink = null;
     state.tgNote = `Added ${activityText(joined[0].label)}.`;
   }
@@ -2190,6 +2218,12 @@ function telegramText(tag, text, className = "") {
   node.className = className;
   node.textContent = text;
   return node;
+}
+
+function telegramFocus(key) {
+  [...ui["telegram-body"].querySelectorAll("[data-key]")]
+    .find((node) => node.dataset.key === key)
+    ?.focus({ preventScroll: true });
 }
 
 // Not disabled while busy, which would drop its focus; busy() ignores repeats.
@@ -2271,7 +2305,9 @@ function telegramExtra(status) {
     "bot_id",
     "previous_bot_id",
     "manageable",
+    "enrollment_id",
     "token_file",
+    "platform",
     "retrying",
   ];
   if (status.state === "error") known.push("detail");
@@ -2299,14 +2335,10 @@ function telegramContent(status) {
     nodes.push(
       telegramText(
         "p",
-        "Restart Chan once it is fixed. If the token is wrong, get it from @BotFather again and replace it with this command:",
+        "Restart Chan once it is fixed. If the token is wrong, get it from @BotFather again and replace it:",
         "muted",
       ),
-      telegramText(
-        "code",
-        telegramTokenCommand(status.token_file),
-        "tg-command",
-      ),
+      ...telegramStore(status),
     );
   if (typeof status.previous_bot_id === "number") {
     const box = document.createElement("div");
@@ -2342,22 +2374,39 @@ function telegramSetup(status) {
   create.textContent =
     "In Telegram, message @BotFather, send /newbot, and follow it to get a bot token. The token is a password for the bot.";
   const store = document.createElement("li");
-  store.append(
+  store.append(...telegramStore(status));
+  const restart = document.createElement("li");
+  restart.textContent = "Restart Chan.";
+  steps.append(create, store, restart);
+  const copy =
+    status.platform === "windows"
+      ? telegramCopy("copy-path", "Copy path", status.token_file)
+      : telegramCopy(
+          "copy-command",
+          "Copy command",
+          telegramTokenCommand(status.token_file),
+        );
+  return [steps, copy];
+}
+
+// How to store the token on the computer that runs Chan, which need not be
+// like the one showing this page.
+function telegramStore(status) {
+  if (status.platform === "windows")
+    return [
+      telegramText(
+        "span",
+        "On the computer that runs Chan, save the token, and nothing else, in this file. Its name has no extension. Make sure that only your account can read it: on Windows the bridge does not check.",
+      ),
+      telegramText("code", status.token_file, "tg-command"),
+    ];
+  return [
     telegramText(
       "span",
       "On the computer that runs Chan, run this command and paste the token when asked. It stays off the screen and out of your shell history.",
     ),
     telegramText("code", telegramTokenCommand(status.token_file), "tg-command"),
-  );
-  const restart = document.createElement("li");
-  restart.textContent = "Restart Chan.";
-  steps.append(create, store, restart);
-  const copy = telegramCopy(
-    "copy-command",
-    "Copy command",
-    telegramTokenCommand(status.token_file),
-  );
-  return [steps, copy];
+  ];
 }
 
 // Removed first, because an existing file would keep its own mode.
@@ -2394,6 +2443,7 @@ function telegramPeople(status) {
           const link = await request("telegram_enroll");
           state.tgNote = "";
           state.tgLink = {
+            id: link.enrollment_id,
             url: link.url,
             until: Date.now() + link.expires_in * 1000,
           };
@@ -2441,9 +2491,13 @@ function telegramLink(link) {
   actions.append(
     telegramCopy("copy-link", "Copy link", link.url),
     telegramButton("cancel", "Cancel link", async () => {
-      await request("telegram_cancel_enroll");
+      const { cancelled } = await request("telegram_cancel_enroll", {
+        enrollment_id: link.id,
+      });
       state.tgLink = null;
-      state.tgNote = "The link was cancelled.";
+      state.tgNote = cancelled
+        ? "The link was cancelled."
+        : "The link had already stopped working.";
     }),
   );
   box.append(
@@ -2483,7 +2537,7 @@ function telegramChats(status) {
   section.append(
     telegramText(
       "p",
-      `Add the bot to a group and send ${command} there to list it here. In a group only the people above can use it.`,
+      `Add the bot to a group and send ${command} there to list it here. In a group only the people above can use it. Disabling a chat also disconnects it from its conversation.`,
       "muted",
     ),
   );
@@ -2511,16 +2565,14 @@ function telegramChat(chat) {
   const controls = document.createElement("div");
   controls.className = "wa-chat-controls";
   const enable = telegramButton(`enable-${chat.id}`, "Enable", async () => {
-    await request("telegram_set_chat", {
-      chat_id: chat.id,
-      enabled: !chat.enabled,
-    });
-    await refreshTelegram();
+    await telegramChange(chat, "telegram_set_chat", { enabled: !chat.enabled });
   });
   enable.setAttribute("aria-pressed", String(!!chat.enabled));
   enable.setAttribute("aria-label", `Enable ${title}, ID ${chat.id}`);
   controls.append(enable, telegramBinding(chat, title));
   row.append(head, controls);
+  if (chat.bound_elsewhere && state.tgConfirm?.chat_id === chat.id)
+    row.append(telegramConfirm(chat, state.tgConfirm));
   if (group) {
     // Reported for groups that are not set up yet, where it helps to decide.
     const speaker = chat.allowed_speaker;
@@ -2543,6 +2595,53 @@ function telegramChat(chat) {
     );
   }
   return row;
+}
+
+// Change a chat, asking first when that undoes another workspace's binding. The
+// server refuses it without `take_over`, however old this page's list is.
+async function telegramChange(chat, op, args = {}) {
+  if (chat.bound_elsewhere && args.enabled !== true) {
+    state.tgConfirm = { chat_id: chat.id, op, args };
+    renderTelegram();
+    telegramFocus(`keep-${chat.id}`);
+    return;
+  }
+  await request(op, { chat_id: chat.id, ...args });
+  await refreshTelegram();
+}
+
+function telegramConfirm(chat, { op, args }) {
+  const box = document.createElement("div");
+  box.className = "tg-box";
+  const effect = {
+    telegram_set_chat: "Disabling it disconnects it there.",
+    telegram_unbind: "This disconnects it there.",
+    telegram_bind: "This disconnects it there and connects it here.",
+  }[op];
+  const question = telegramText(
+    "p",
+    `This chat is connected to a conversation in another workspace. ${effect}`,
+    "wa-warning",
+  );
+  question.id = `tg-confirm-${chat.id}`;
+  const actions = document.createElement("div");
+  actions.className = "tg-actions";
+  const close = () => {
+    state.tgConfirm = null;
+    renderTelegram();
+    telegramFocus(`enable-${chat.id}`);
+  };
+  const keep = telegramButton(`keep-${chat.id}`, "Keep it", async () => close());
+  const take = telegramButton(`take-${chat.id}`, "Disconnect it there", async () => {
+    close();
+    await request(op, { chat_id: chat.id, ...args, take_over: true });
+    await refreshTelegram();
+  });
+  for (const button of [keep, take])
+    button.setAttribute("aria-describedby", question.id);
+  actions.append(keep, take);
+  box.append(question, actions);
+  return box;
 }
 
 function telegramBinding(chat, title) {
@@ -2571,13 +2670,12 @@ function telegramBinding(chat, title) {
   select.disabled = !state.connected || !chat.enabled;
   select.addEventListener("change", () =>
     busy(`tg-bind-${chat.id}`, async () => {
+      // busy() has replaced this picker by now, but it keeps its value.
       if (select.value)
-        await request("telegram_bind", {
-          chat_id: chat.id,
+        await telegramChange(chat, "telegram_bind", {
           conversation_id: select.value,
         });
-      else await request("telegram_unbind", { chat_id: chat.id });
-      await refreshTelegram();
+      else await telegramChange(chat, "telegram_unbind");
     }),
   );
   return select;

@@ -378,16 +378,34 @@ async fn sockets_get_changes_but_only_the_asker_gets_the_link() {
     server.abort();
 }
 
+fn code(link: &Value) -> &str {
+    link["url"].as_str().unwrap().split_once('=').unwrap().1
+}
+
+async fn next(feed: &mut Feed) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(10), feed.next());
+    frame.await.expect("a frame is pushed")
+}
+
+fn cancel(link: &Value) -> Value {
+    json!({"op": "telegram_cancel_enroll", "enrollment_id": link["enrollment_id"]})
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_link_enrolls_nobody() {
     let setup = Setup::connected().await;
     let link = setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
-    let cancel = json!({"op": "telegram_cancel_enroll"});
-    assert_eq!(setup.ask(cancel.clone()).await.unwrap()["cancelled"], true);
-    assert_eq!(setup.ask(cancel).await.unwrap()["cancelled"], false);
-    let code = link["url"].as_str().unwrap().split_once('=').unwrap().1;
+    assert_eq!(
+        setup.telegram.status()["enrollment_id"],
+        link["enrollment_id"]
+    );
+    assert_eq!(setup.ask(cancel(&link)).await.unwrap()["cancelled"], true);
+    assert_eq!(setup.telegram.status()["enrollment_id"], Value::Null);
+    assert_eq!(setup.ask(cancel(&link)).await.unwrap()["cancelled"], false);
     let private = json!({"id": 7, "type": "private"});
-    setup.api.says(private, 7, &format!("/start {code}"));
+    setup
+        .api
+        .says(private, 7, &format!("/start {}", code(&link)));
     setup.api.says(group(), 7, "after it");
     setup
         .until("the later message", "telegram_chats", |answer| {
@@ -396,6 +414,160 @@ async fn a_cancelled_link_enrolls_nobody() {
         .await;
     let users = setup.ask(json!({"op": "telegram_users"})).await.unwrap();
     assert_eq!(users["users"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_link_is_announced_and_cannot_cancel_the_new_one() {
+    let setup = Setup::connected().await;
+    let mut feed = setup.telegram.feed();
+    assert_eq!(feed.current()["enrollment_id"], Value::Null);
+    let old = setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
+    assert_eq!(next(&mut feed).await["enrollment_id"], old["enrollment_id"]);
+    let new = setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
+    assert_ne!(old["enrollment_id"], new["enrollment_id"]);
+    let pushed = next(&mut feed).await;
+    assert_eq!(pushed["enrollment_id"], new["enrollment_id"]);
+    assert!(!pushed.to_string().contains(code(&new)));
+
+    assert_eq!(setup.ask(cancel(&old)).await.unwrap()["cancelled"], false);
+    assert_eq!(
+        setup.telegram.status()["enrollment_id"],
+        new["enrollment_id"]
+    );
+    let private = json!({"id": 7, "type": "private"});
+    setup
+        .api
+        .says(private, 7, &format!("/start {}", code(&new)));
+    setup
+        .until("the enrollment", "telegram_users", |answer| {
+            answer["users"][0]["id"] == 7
+        })
+        .await;
+    setup
+        .until("the used link to go", "telegram_status", |status| {
+            status["enrollment_id"].is_null()
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn making_and_cancelling_a_link_wait_for_each_other() {
+    let setup = Setup::connected().await;
+    let link = setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
+    for request in [cancel(&link), json!({"op": "telegram_enroll"})] {
+        // Another request is between changing the code and changing the id.
+        let changing = setup.telegram.changing.lock().await;
+        let mut waiting = std::pin::pin!(setup.ask(request));
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut waiting).await;
+        assert!(early.is_err());
+        drop(changing);
+        waiting.await.unwrap();
+        let live = setup.telegram.status()["enrollment_id"].is_string();
+        let _changing = setup.telegram.changing.lock().await;
+        assert_eq!(setup.telegram.bot.cancel_enrollment().await.unwrap(), live);
+    }
+}
+
+#[tokio::test]
+async fn an_expired_or_stopped_link_has_no_id() {
+    let setup = Setup::connected().await;
+    let gone = |status: &Value| status["enrollment_id"].is_null();
+    setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
+    // Lets the link's watcher set its timer.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!gone(&setup.telegram.status()));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(601)).await;
+    tokio::time::resume();
+    setup.until("the expiry", "telegram_status", gone).await;
+
+    setup.ask(json!({"op": "telegram_enroll"})).await.unwrap();
+    assert!(!gone(&setup.telegram.status()));
+    setup.telegram.bot.shutdown().await;
+    setup.until("the stop", "telegram_status", gone).await;
+}
+
+/// A second workspace with a conversation of its own, `theirs`.
+async fn other_with_conversation(setup: &Setup) -> Arc<Tenant> {
+    let other = setup.other_tenant().await;
+    other
+        .create(
+            "theirs".into(),
+            "create".into(),
+            "codex".into(),
+            "Other work".into(),
+            None,
+            BrowserContext {
+                window_id: Some("other-window".into()),
+                tab_id: None,
+                pane_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    other
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_workspaces_binding_is_only_undone_when_told_to() {
+    let setup = Setup::connected().await;
+    let other = other_with_conversation(&setup).await;
+    let enable = json!({"op": "telegram_set_chat", "chat_id": GROUP, "enabled": true});
+    let ours = json!({"op": "telegram_bind", "chat_id": GROUP, "conversation_id": "conversation"});
+    for request in [
+        json!({"op": "telegram_bind", "chat_id": GROUP, "conversation_id": "theirs"}),
+        json!({"op": "telegram_unbind", "chat_id": GROUP}),
+        json!({"op": "telegram_set_chat", "chat_id": GROUP, "enabled": false}),
+    ] {
+        setup.ask(enable.clone()).await.unwrap();
+        setup.ask(ours.clone()).await.unwrap();
+        let bound = || async {
+            let chat = setup.telegram.bot.chats().await.unwrap().remove(0);
+            (chat.enabled, chat.owner, chat.conversation)
+        };
+        let before = bound().await;
+        assert_eq!(before.1.as_ref(), Some(&setup.fixture.owner));
+        let error = setup.ask_as(&other, request.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("another workspace"), "{error}");
+        assert_eq!(bound().await, before, "{request}");
+        // Enabling what is enabled takes nothing from anyone.
+        setup.ask_as(&other, enable.clone()).await.unwrap();
+        assert_eq!(bound().await, before);
+
+        let mut confirmed = request;
+        confirmed["take_over"] = json!(true);
+        setup.ask_as(&other, confirmed.clone()).await.unwrap();
+        assert_ne!(bound().await.1, before.1, "{confirmed}");
+        // Back to nothing bound; its own binding needs no confirmation.
+        let unbind = json!({"op": "telegram_unbind", "chat_id": GROUP});
+        setup.ask_as(&other, unbind).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_workspaces_binding_at_once_one_is_refused() {
+    let setup = Arc::new(Setup::connected().await);
+    let other = other_with_conversation(&setup).await;
+    let enable = json!({"op": "telegram_set_chat", "chat_id": GROUP, "enabled": true});
+    setup.ask(enable).await.unwrap();
+    for _ in 0..50 {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (tenant, conversation) in [
+            (setup.fixture.tenant.clone(), "conversation"),
+            (other.clone(), "theirs"),
+        ] {
+            let setup = setup.clone();
+            tasks.spawn(async move {
+                let bind = json!({
+                    "op": "telegram_bind", "chat_id": GROUP, "conversation_id": conversation,
+                });
+                setup.ask_as(&tenant, bind).await.is_ok()
+            });
+        }
+        let bound = tasks.join_all().await;
+        assert_eq!(bound.iter().filter(|bound| **bound).count(), 1);
+        setup.telegram.bot.unbind_chat(GROUP).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -415,6 +587,7 @@ async fn without_a_token_the_panel_is_told_where_to_put_it() {
     assert_eq!(status["manageable"], true);
     let token_file = status["token_file"].as_str().unwrap();
     assert!(std::path::Path::new(token_file).is_absolute());
+    assert_eq!(status["platform"], std::env::consts::FAMILY);
     let error = setup.ask(json!({"op": "telegram_enroll"})).await;
     assert!(error.is_err());
 }

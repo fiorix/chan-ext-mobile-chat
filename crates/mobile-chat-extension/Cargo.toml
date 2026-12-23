@@ -37,6 +37,9 @@ whatsapp-rust = { version = "=0.7.0", optional = true, default-features = false,
     "signal",
 ] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [features]
 default = ["telegram", "whatsapp"]
 telegram = ["dep:bridge-core", "dep:telegram-bridge"]

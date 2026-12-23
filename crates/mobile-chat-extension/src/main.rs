@@ -574,7 +574,9 @@ enum ClientAction {
     #[cfg(feature = "telegram")]
     TelegramEnroll,
     #[cfg(feature = "telegram")]
-    TelegramCancelEnroll,
+    TelegramCancelEnroll {
+        enrollment_id: String,
+    },
     #[cfg(feature = "telegram")]
     TelegramUsers,
     #[cfg(feature = "telegram")]
@@ -587,15 +589,24 @@ enum ClientAction {
     TelegramSetChat {
         chat_id: i64,
         enabled: bool,
+        /// Also when that undoes another workspace's binding.
+        #[serde(default)]
+        take_over: bool,
     },
     #[cfg(feature = "telegram")]
     TelegramBind {
         chat_id: i64,
         conversation_id: String,
+        /// Also when that undoes another workspace's binding.
+        #[serde(default)]
+        take_over: bool,
     },
     #[cfg(feature = "telegram")]
     TelegramUnbind {
         chat_id: i64,
+        /// Also when that undoes another workspace's binding.
+        #[serde(default)]
+        take_over: bool,
     },
     /// Accept that the bot changed to the one with this id.
     #[cfg(feature = "telegram")]
@@ -842,7 +853,9 @@ async fn handle_client(
         #[cfg(feature = "telegram")]
         ClientAction::TelegramEnroll => telegram()?.enroll().await,
         #[cfg(feature = "telegram")]
-        ClientAction::TelegramCancelEnroll => telegram()?.cancel_enroll().await,
+        ClientAction::TelegramCancelEnroll { enrollment_id } => {
+            telegram()?.cancel_enroll(&enrollment_id).await
+        }
         #[cfg(feature = "telegram")]
         ClientAction::TelegramUsers => telegram()?.users().await,
         #[cfg(feature = "telegram")]
@@ -850,16 +863,29 @@ async fn handle_client(
         #[cfg(feature = "telegram")]
         ClientAction::TelegramChats => telegram()?.chats(tenant).await,
         #[cfg(feature = "telegram")]
-        ClientAction::TelegramSetChat { chat_id, enabled } => {
-            telegram()?.set_chat(chat_id, enabled).await
+        ClientAction::TelegramSetChat {
+            chat_id,
+            enabled,
+            take_over,
+        } => {
+            telegram()?
+                .set_chat(tenant, chat_id, enabled, take_over)
+                .await
         }
         #[cfg(feature = "telegram")]
         ClientAction::TelegramBind {
             chat_id,
             conversation_id,
-        } => telegram()?.bind(tenant, chat_id, &conversation_id).await,
+            take_over,
+        } => {
+            telegram()?
+                .bind(tenant, chat_id, &conversation_id, take_over)
+                .await
+        }
         #[cfg(feature = "telegram")]
-        ClientAction::TelegramUnbind { chat_id } => telegram()?.unbind(chat_id).await,
+        ClientAction::TelegramUnbind { chat_id, take_over } => {
+            telegram()?.unbind(tenant, chat_id, take_over).await
+        }
         #[cfg(feature = "telegram")]
         ClientAction::TelegramAcknowledgeBot { bot_id } => {
             telegram()?.acknowledge_bot(bot_id).await
