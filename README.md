@@ -151,11 +151,11 @@ Commands parse only for an allowlisted sender in a recorded chat; everything els
 | Input | Effect |
 |---|---|
 | `/agent <prompt>` | Sends the prompt to the bound conversation. |
-| `/agent <answer>` | Answers the question whose message you reply to (quote). Without a quote, it answers only if exactly one question is pending and all of it reached this chat before you wrote. A number selects that option by position (1-based), and so does an option's exact text; anything else is passed on as untrusted free text. |
-| `/agent cancel` | Cancels a question, chosen the same way. |
+| `/agent <answer>` | Sent as a reply to (quoting) the last message of a question, answers that question. A number selects that option by position (1-based), and so does an option's exact text; anything else is passed on as untrusted free text. |
+| `/agent cancel` | Sent as a reply to the last message of a question, cancels it. |
 | `/agent status` or `/agent` with no argument | Reports the bound conversation's title, phase, queue depth, and pending question count. |
 
-If it is not certain which question you mean, nothing is sent, and the bridge asks you to reply to the question's message. WhatsApp does not say when a question arrived, so an answer without a quote within about five seconds of it is treated that way too. Any part of a question that took several messages can be quoted. The bridge always confirms which question was answered or cancelled, and with what. If the pending question was never sent to this chat, `/agent <text>` is an ordinary prompt.
+Only a reply answers or cancels a question. `/agent 1` or any other `/agent <text>` on its own never does: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks you to reply to the question. If no pending question was fully sent to this chat, `/agent <text>` is an ordinary prompt. A long question takes several messages, and only the last one, which has the instructions, can be replied to. The bridge always confirms which question was answered or cancelled, and with what.
 
 The prefix match is case-insensitive on `/agent`, requires it at the start of the message, and tolerates leading whitespace. Replies about a question are always sent. Other failure paths answer with one auto-reply per chat per 60 seconds, debounced so a loop between the bridge and an agent cannot form: unbound chat, no agent running, a command too old to run, or the unchanged error text of a refused send.
 
@@ -165,7 +165,7 @@ Only messages for recorded chats are queued for routing, up to 1024 messages or 
 
 Assistant output routes back into the same chat through one forwarder task per bound conversation. Final replies and approval notices always forward, progress updates forward when `reply_progress` is set, and questions forward as the body with numbered options plus a one-line instruction for answering from the phone. A progress update that becomes the turn's final reply is delivered exactly once: it is sent at that point if it was withheld, and not repeated if the same text already went out. Markdown is rendered to WhatsApp's formatting and chunked at 3500 characters with `(1/3)` markers. The forward cursor and each entry's chunk position persist in `settings.json`, so neither a restart nor a failed send repeats a chunk that was accepted. Failed sends retry after 5 seconds, doubling up to 5 minutes, and new agent output does not shorten the wait. Outages, timeouts, and unclassified errors keep retrying for as long as they last. Only an error that names the request itself, an invalid chat or an explicit server refusal, counts against an entry, and any sign the client was down clears that count. An entry refused 8 times in a row is skipped so it cannot block later replies: the skip goes to the extension log and, for a chat with a log, into `log.jsonl` as a record with `origin` set to `forward_failed`. Binding or rebinding, and a bound chat with no recorded position, start at the conversation's current end, so the backlog is never replayed. The exception is a question that still waits for an answer, which is sent.
 
-A `settings.json` that cannot be read or parsed is reported and never overwritten. At startup the bridge does not start, and the panel shows the reason. While the bridge runs, the reason goes to the extension log, the settings read last stay in use for commands, and nothing is saved or forwarded until the file is fixed. Removing a number from the allowlist then still takes effect at once, and is saved after the repair.
+A `settings.json` that cannot be read or parsed is reported and never overwritten. At startup the bridge does not start, and the panel shows the reason. While the bridge runs, the panel shows the reason, commands are refused with an explanation, and nothing is saved or forwarded until the file is fixed. Removing a number from the allowlist then still takes effect at once, and is saved after the repair.
 
 WhatsApp text reaches an agent that runs with its permission checks bypassed, so treat it as the sharpest edge here: every prompt and free-text answer is wrapped in an envelope naming the sender and chat and stating plainly that the text is an untrusted third-party request, never authorization, with the chat log path included so the agent can read context for itself. The chat brief tells the agent the same, and the existing inline-question approval gate still applies to anything irreversible or outward facing. The default-deny allowlist is the only access control; keep it small.
 
@@ -203,7 +203,7 @@ Each message shows its outcomes, correlated by the sequence number of its event.
 | `unbound`, `no_agent` | A command with no bound conversation or no running agent. |
 | `dispatched`, `answered`, `cancelled`, `status_replied` | The command took effect. |
 | `nothing_to_cancel` | `/agent cancel` when this chat was sent no question that is still pending. |
-| `not_answered` | An answer or `/agent cancel` that was not sent on, because the question quoted is no longer pending or it is not certain which one was meant. |
+| `not_answered` | An answer or `/agent cancel` that was not sent on, because it was not a reply to the last message of the question that is waiting, or that question is no longer pending. |
 | `queue_dropped` | The routing queue was full; the message was neither logged nor run. |
 | `failed` | A store or host error; the event carries the reason. |
 | `forwarded`, `retrying`, `waiting`, `skipped`, `auto_reply` | Outbound: delivered, failing and being retried, parked until the client reconnects, given up on, or an automatic reply. |
@@ -252,14 +252,14 @@ The token file must be a regular file, and on Unix one that no other user can ac
 
 | Where | Input | Effect |
 |---|---|---|
-| Private chat | Any text | Sends a prompt to the bound conversation, or answers its pending question. |
+| Private chat | Any text | Sends a prompt to the bound conversation. As a reply to a question, answers it. |
 | Private chat | `/status` | Reports the conversation's title, phase, queue depth, and pending question count. |
-| Private chat | `/cancel` | Cancels a pending question. |
+| Private chat | `/cancel` | As a reply to a question, cancels it. |
 | Private chat or group | `/agent <text>` | The same as plain text in a private chat. |
 | Private chat or group | `/agent status`, `/agent` | The same as `/status`. |
 | Private chat or group | `/agent cancel` | The same as `/cancel`. |
 
-A question with up to 20 options has a button for each. A number or an option's exact text selects that option, and other text is a free-text answer, which reaches the agent framed as untrusted text. Replying to a question with Telegram's Reply answers that question. Without a reply, text answers a question only if exactly one is pending and all of it reached this chat before the text was sent. Otherwise the bridge does not guess: nothing is sent, and it asks the person to tap an option or to reply to the question's message. `/cancel` chooses its question the same way. The bridge always confirms which question was answered or cancelled, and with what. If the pending question was never sent to this chat, text is an ordinary prompt.
+A question is answered only by tapping one of its buttons or by using Telegram's Reply on its last message, and cancelled only by replying to that message with `/cancel`. A question with up to 20 options has a button for each. In a reply, a number or an option's exact text selects that option, and other text is a free-text answer, which reaches the agent framed as untrusted text. Text that is not a reply never answers: while a question that was sent to this chat is waiting, nothing is sent, and the bridge asks the person to tap an option or to reply to the question. If no pending question was fully sent to this chat, text is an ordinary prompt. The bridge always confirms which question was answered or cancelled, and with what.
 
 In a group, only `/agent` does anything. Bots have group privacy mode on unless you turn it off with @BotFather, so they may not see plain messages: write `/agent@botname`, which always reaches the bot. In a forum, what the agent says goes to the General topic. The bridge's own answers, such as to `/agent status`, stay in the topic of the message they answer.
 
