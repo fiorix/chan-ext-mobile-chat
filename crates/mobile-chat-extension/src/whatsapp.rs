@@ -34,7 +34,7 @@ use whatsapp_bridge::inbound::InboundGate;
 use whatsapp_bridge::pairing::{Effect, Pairing, Phase as PairPhase, Snapshot};
 use whatsapp_bridge::route_in::Router;
 use whatsapp_bridge::settings::{SenderSettings, SettingsStore};
-use whatsapp_bridge::transport::{ChatMeta, ChatStore, ForwarderSet, primed_cursor};
+use whatsapp_bridge::transport::{ChatMeta, ChatStore, ForwarderSet, primed_cursor_with_questions};
 #[cfg(unix)]
 use whatsapp_bridge::watch::WatchServer;
 use whatsapp_bridge::{Bridge, BridgeConfig, Host, State};
@@ -790,13 +790,15 @@ impl Whatsapp {
                     let data = chat.data();
                     // Stop at a streaming text: it is still being written and
                     // its final form is what this binding should deliver.
-                    let (entry, open) = primed_cursor(
-                        data.entries
-                            .iter()
-                            .take_while(|entry| entry.kind != "stream")
-                            .filter(|entry| entry.role == "assistant")
-                            .map(|entry| (entry.id.as_str(), entry.kind.as_str())),
-                    );
+                    // As the host shows them, where a tool approval is a
+                    // notice and not a question.
+                    let entries: Vec<_> = data
+                        .entries
+                        .iter()
+                        .take_while(|entry| entry.kind != "stream")
+                        .map(|entry| crate::host::entry_view(&data, entry))
+                        .collect();
+                    let (entry, open) = primed_cursor_with_questions(entries.iter());
                     settings.set_binding_at(
                         jid,
                         id,
@@ -1215,8 +1217,7 @@ mod tests {
             .clone();
 
         // A new binding primes the watermark at the conversation's current
-        // latest assistant entry, so the forwarder's first pass is a no-op
-        // and the backlog does not replay into WhatsApp.
+        // latest assistant entry, so the backlog does not replay into WhatsApp.
         whatsapp
             .set_chat(
                 &fixture.tenant,
@@ -1377,6 +1378,63 @@ mod tests {
         let sent = sink.sent.lock().unwrap().clone();
         assert_eq!(sent[0], "THE FINAL ANSWER");
         assert!(sent[1].contains("Open Mobile Chat to approve"));
+    }
+
+    #[tokio::test]
+    async fn a_new_binding_sends_what_waits_for_an_answer_but_no_approval() {
+        let fixture = fixture().await;
+        let (whatsapp, _root) = whatsapp_only().await;
+        emit_text(&fixture.chat, "r1", "reply", "BACKLOG").await;
+        let ask = |id: &str, title: &str, approval: bool| {
+            json!({"type":"question","request_id":id,"questions":[
+                {"id":"q","title":title,"options":["One","Two"],"approval":approval}
+            ]})
+        };
+        for event in [
+            ask("settled", "Already settled?", false),
+            ask("open", "Which one?", false),
+            ask("approval", "Run this command?", true),
+        ] {
+            fixture
+                .chat
+                .change(move |data| crate::structured::apply_event(data, event))
+                .await
+                .unwrap();
+        }
+        let settled = {
+            let data = fixture.chat.data();
+            let entry = data.entries.iter().find(|e| e.body.contains("Already"));
+            entry.unwrap().id.clone()
+        };
+        fixture
+            .chat
+            .change(move |data| {
+                let mut entries = data.entries.iter_mut();
+                let entry = entries.find(|entry| entry.id == settled).unwrap();
+                entry.question.as_mut().unwrap().status = crate::model::QuestionStatus::Answered;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        whatsapp
+            .set_chat(
+                &fixture.tenant,
+                FORWARD_JID,
+                Some(true),
+                Some("conversation".into()),
+            )
+            .await
+            .unwrap();
+        let (forwarder, sink) = forwarder(&fixture.state, &whatsapp, true);
+        for _ in 0..2 {
+            forwarder
+                .forward_once(FORWARD_JID, &fixture.owner, "conversation")
+                .await
+                .unwrap();
+        }
+        let sent = sink.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("Which one?") && sent[0].contains("/agent 1"));
     }
 
     /// The Claude adapter's turn: one id streams, is committed as progress,

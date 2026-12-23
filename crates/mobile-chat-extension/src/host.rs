@@ -120,7 +120,7 @@ fn phase_label(phase: &Phase) -> String {
     .to_string()
 }
 
-fn entry_view(data: &Conversation, entry: &Entry) -> EntryView {
+pub(crate) fn entry_view(data: &Conversation, entry: &Entry) -> EntryView {
     let approval = entry.question.as_ref().is_some_and(|question| {
         question
             .native
