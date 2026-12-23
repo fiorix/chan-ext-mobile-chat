@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{Button, InlineKeyboard};
 use crate::settings::Settings;
-use crate::telegram_text;
+use crate::telegram_text::{self, is_label};
 
 /// The marker type for Telegram.
 pub struct Telegram;
@@ -126,7 +126,7 @@ pub(crate) fn html_to_text(html: &str, with_urls: bool) -> String {
         } else if tag == "/a"
             && let Some((url, start)) = link.take()
             && with_urls
-            && out[start..] != url
+            && !is_label(&out[start..], &url)
         {
             out.push_str(&format!(" ({url})"));
         }

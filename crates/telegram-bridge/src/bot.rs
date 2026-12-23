@@ -13,7 +13,6 @@ use bridge_core::transport::Transport;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
 
 use crate::api::{ApiClient, ApiConfig, ApiError, BotCommand, BotToken, PollConfig, Poller, User};
 use crate::enroll::{CODE_LIFETIME_SECS, Enrollment};
@@ -32,11 +31,6 @@ const FORWARDER_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// How long shutdown lets the update being handled finish. Cutting it off
 /// loses it, since it is already logged.
 const HANDLER_GRACE: Duration = Duration::from_secs(2);
-
-/// How long after a failed poll, on top of the poller's own waits, silence
-/// means polling works again. The poller reports failures and updates, but not
-/// a poll that returns nothing.
-const RECOVERY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Startup values, the `[telegram]` section of the configuration.
 #[derive(Debug, Clone)]
@@ -787,24 +781,23 @@ impl Runner {
         *lock(&self.me) = Some(me.clone());
         self.status.send_replace(self.connected(&me).await);
 
-        let recovery = config.poll.wait + config.poll.retry_max + RECOVERY_MARGIN;
-        let mut recovered_at: Option<Instant> = None;
+        let mut healthy = poller.healthy();
+        let mut failing = false;
         loop {
             let received = tokio::select! {
                 biased;
                 () = stopped(stop) => return,
                 received = poller.recv() => received,
-                () = tokio::time::sleep_until(recovered_at.unwrap_or_else(Instant::now)),
-                    if recovered_at.is_some() =>
-                {
-                    recovered_at = None;
+                // After `recv`, so that a failure still queued is shown first.
+                true = async { healthy.wait_for(|healthy| *healthy).await.is_ok() }, if failing => {
+                    failing = false;
                     self.status.send_replace(self.connected(&me).await);
                     continue;
                 }
             };
             match received {
                 Some(Ok(update)) => {
-                    if recovered_at.take().is_some() {
+                    if std::mem::take(&mut failing) {
                         self.status.send_replace(self.connected(&me).await);
                     }
                     let update_id = update.update_id;
@@ -838,7 +831,7 @@ impl Runner {
                     if error == ApiError::Unauthorized {
                         return;
                     }
-                    recovered_at = Some(Instant::now() + recovery);
+                    failing = true;
                 }
                 None => return,
             }

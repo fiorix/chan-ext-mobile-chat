@@ -156,23 +156,25 @@ fn utf16_len(text: &str) -> usize {
 /// Whether Telegram would refuse `text` as empty. Besides whitespace that
 /// covers what its server removes, replaces with a space or ignores.
 fn is_blank(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                '\u{30a}'
-                    | '\u{333}'
-                    | '\u{33f}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2800}'
-                    | '\u{feff}'
-                    | '\u{fffc}'
-                    | '\u{e0000}'..='\u{e007f}'
-            )
-    })
+    text.chars().all(is_blank_char)
+}
+
+fn is_blank_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{30a}'
+                | '\u{333}'
+                | '\u{33f}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2800}'
+                | '\u{feff}'
+                | '\u{fffc}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
 }
 
 struct Span {
@@ -386,9 +388,14 @@ impl Doc {
     }
 }
 
+/// Whether a link's text already is its URL, give or take blanks.
+pub(crate) fn is_label(text: &str, url: &str) -> bool {
+    text.trim_matches(is_blank_char) == url
+}
+
 fn append_url(out: &mut String, link: Option<(Rc<str>, usize)>) {
     if let Some((url, start)) = link
-        && out[start..] != *url
+        && !is_label(&out[start..], &url)
     {
         out.push_str(&format!(" ({url})"));
     }
@@ -616,7 +623,12 @@ impl Renderer {
         let Some(start) = self.links.last().map(|link| link.start) else {
             return;
         };
-        if self.sink_len() == start {
+        let label = match self.cell() {
+            Some(cell) => &cell[start..],
+            None => &self.doc.text[start..],
+        };
+        // Telegram drops a link with nothing to tap.
+        if is_blank(label) {
             let url = self.links[self.links.len() - 1].url.clone();
             self.push(&url, None);
         }
@@ -626,7 +638,9 @@ impl Renderer {
             Some(cell) => cell.as_str(),
             None => self.doc.text.as_str(),
         };
-        let named = link.as_ref().is_some_and(|link| sink[start..] != *link.url);
+        let named = link
+            .as_ref()
+            .is_some_and(|link| !is_label(&sink[start..], &link.url));
         self.push(suffix, None);
         if let Some(link) = link
             && !linked
@@ -1006,6 +1020,24 @@ mod tests {
         }
         let long = format!("[a](https://e.com/{})", "x".repeat(URL_MAX_BYTES));
         assert!(one(&long).starts_with("a (https://e.com/"));
+    }
+
+    #[test]
+    fn a_link_with_a_blank_label_shows_its_url() {
+        let url = "https://e.com";
+        for label in ["", " ", "\u{200b}", "&nbsp;"] {
+            let markdown = format!("see [{label}]({url})");
+            let html = one(&markdown);
+            assert!(html.contains(&format!("{url}</a>")), "{label:?}: {html}");
+            let plain = &render(&markdown)[0].plain;
+            assert_eq!(plain.matches(url).count(), 1, "{label:?}: {plain}");
+            assert_eq!(crate::transport::html_to_text(&html, true), *plain);
+
+            let unsafe_link = one(&format!("[{label}](tg://user?id=1)"));
+            assert_eq!(unsafe_link.matches("tg://").count(), 1, "{unsafe_link}");
+            assert!(!unsafe_link.contains("<a"), "{unsafe_link}");
+        }
+        assert!(one(&format!("![ ]({url})")).ends_with(&format!("{url}</a>]")));
     }
 
     #[test]

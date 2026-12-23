@@ -23,7 +23,7 @@ use bridge_core::store::{ChatDir, LogRecord};
 use bridge_core::transport::Transport;
 use tokio::sync::Mutex;
 
-use crate::api::{CallbackQuery, Chat, ChatKind, Message, Update, UpdateKind, User};
+use crate::api::{CallbackQuery, Chat, ChatKind, MediaKind, Message, Update, UpdateKind, User};
 use crate::bot::{BotIdentity, Shared};
 use crate::names;
 use crate::outbound::TelegramSink;
@@ -144,6 +144,9 @@ impl Router {
     }
 
     async fn message(&self, message: &Message) -> Result<()> {
+        if message.migrate_to_chat_id.is_some() || message.migrate_from_chat_id.is_some() {
+            return self.follow_migration(message).await;
+        }
         let Some(from) = &message.from else {
             return Ok(());
         };
@@ -153,7 +156,7 @@ impl Router {
         }
         let private = chat.kind == ChatKind::Private;
         // Whether the words are the sender's own, typed as text.
-        let own_words = is_real_user(from) && !message.is_forwarded && !message.has_media;
+        let own_words = is_real_user(from) && message.is_senders_own() && !message.has_media;
         let text = message.text.as_deref().filter(|_| own_words);
 
         if let Some(start) = message.text.as_deref().and_then(slash_command)
@@ -188,7 +191,7 @@ impl Router {
             return Ok(());
         }
 
-        if !self.shared.settings.lock().await.get().allows(from) || message.is_forwarded {
+        if !self.shared.settings.lock().await.get().allows(from) || !message.is_senders_own() {
             return Ok(());
         }
         let Some(text) = text else {
@@ -224,6 +227,29 @@ impl Router {
             Request::Nothing => {}
         }
         Ok(())
+    }
+
+    /// Take a group's settings along when it becomes a supergroup. Telegram
+    /// announces it in both chats; the second finds nothing left to move.
+    async fn follow_migration(&self, message: &Message) -> Result<()> {
+        let id = message.chat.id;
+        let (old, new) = match (
+            message.chat.kind,
+            message.migrate_to_chat_id,
+            message.migrate_from_chat_id,
+        ) {
+            (ChatKind::Group, Some(new), None) => (id, new),
+            (ChatKind::Supergroup, None, Some(old)) => (old, id),
+            _ => return Ok(()),
+        };
+        // Whether both ids are groups is for the move itself to check.
+        if !self.shared.settings.lock().await.get().is_enabled(old) {
+            return Ok(());
+        }
+        self.shared
+            .migrate_chat(old, new)
+            .await
+            .with_context(|| format!("moving chat {old} to its supergroup {new}"))
     }
 
     fn is_for_me(&self, command: &SlashCommand<'_>) -> bool {
@@ -419,6 +445,8 @@ impl Router {
         (record.ts, record.ts_unix) = timestamp(self.shared.now());
         record.kind = "other".to_string();
         record.text = Some(format!("(tapped) {option}"));
+        // The rest describes the bot's own message, not the tap.
+        record.origin = None;
         record.quoted_id = Some(self.sink.message_key(chat_id, message.message_id));
         if !self.append(chat_id, &record).await? {
             return Ok(Tap::say(TAP_INACTIVE));
@@ -469,17 +497,18 @@ impl Router {
             sender_lid: None,
             push_name: names::person(from),
             from_me: false,
-            kind: match message.has_media {
-                true => "other",
-                false => "text",
-            }
-            .to_string(),
+            kind: message.media.map_or("text", MediaKind::as_str).to_string(),
             text: message.text.clone().or_else(|| message.caption.clone()),
             media: None,
             quoted_id: message
                 .reply_to
                 .map(|reply_to| self.sink.message_key(chat_id, reply_to)),
-            origin: message.is_forwarded.then(|| "forwarded".to_string()),
+            origin: match message {
+                _ if message.is_forwarded => Some("forwarded".to_string()),
+                _ if message.via_bot => Some("via_bot".to_string()),
+                _ if message.has_sender_chat => Some("sender_chat".to_string()),
+                _ => None,
+            },
             conversation: None,
             entry: None,
         }

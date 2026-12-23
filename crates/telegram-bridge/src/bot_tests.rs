@@ -6,6 +6,7 @@ use bridge_core::command::{REPLY_FUTURE, REPLY_NO_AGENT, REPLY_STALE, REPLY_UNBO
 use bridge_core::host::{EntryView, SendRequest};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicI64, Ordering};
+use tokio::time::Instant;
 
 const ANA: i64 = 5_000_000_001;
 const EVE: i64 = 5_000_000_002;
@@ -35,6 +36,10 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 fn user(id: i64) -> Value {
     json!({ "id": id, "is_bot": false, "first_name": if id == ANA { "Ana" } else { "Eve" } })
+}
+
+fn inline_bot() -> Value {
+    json!({ "id": 88, "is_bot": true, "first_name": "Gif" })
 }
 
 fn dm(id: i64) -> Value {
@@ -265,6 +270,8 @@ async fn a_code_is_only_good_from_a_person_in_a_private_chat() {
         (dm(136_817_688), shared(136_817_688), json!({})),
         (dm(ANA), user(EVE), json!({})),
         (dm(ANA), user(ANA), json!({ "forward_origin": forwarded })),
+        (dm(ANA), user(ANA), json!({ "via_bot": inline_bot() })),
+        (dm(ANA), user(ANA), json!({ "sender_chat": group() })),
         (
             json!({ "id": ANA, "type": "channel" }),
             user(ANA),
@@ -436,7 +443,7 @@ async fn forwards_and_attachments_are_logged_only() {
     assert!(rig.sent().is_empty());
     let log = rig.log(ANA).await;
     assert_eq!(log.lines().count(), 4);
-    assert!(log.contains(r#""origin":"forwarded""#) && log.contains(r#""kind":"other""#));
+    assert!(log.contains(r#""origin":"forwarded""#) && log.contains(r#""kind":"image""#));
 }
 
 #[tokio::test]
@@ -773,17 +780,28 @@ async fn starting_up_retries_and_a_bad_token_is_final() {
 }
 
 #[tokio::test]
-async fn a_poll_failure_shows_and_clears() {
+async fn a_poll_failure_shows_and_clears_with_the_next_good_poll() {
     let rig = Rig::new().await;
-    rig.fake
-        .fail("getUpdates", 409, "Conflict: other", json!({}));
-    until("the error", || {
-        matches!(rig.bot.status(), Status::Error { retrying: true, .. })
-    })
-    .await;
-    assert!(rig.bot.new_enrollment_link().await.is_ok());
-    rig.says(dm(EVE), EVE, "hi").await;
-    rig.connected().await;
+    let mut status = rig.bot.subscribe();
+    for updates in [false, true] {
+        status.mark_unchanged();
+        for _ in 0..3 {
+            rig.fake
+                .fail("getUpdates", 409, "Conflict: other", json!({}));
+        }
+        let failing = |status: &Status| matches!(status, Status::Error { retrying: true, .. });
+        let shown = tokio::time::timeout(PATIENCE, status.wait_for(failing)).await;
+        drop(shown.expect("the error"));
+        assert!(rig.bot.new_enrollment_link().await.is_ok());
+        if updates {
+            rig.says(dm(EVE), EVE, "hi").await;
+        }
+        // Well below the poll's own wait plus the longest retry delay.
+        let working = |status: &Status| matches!(status, Status::Connected { .. });
+        let shown =
+            tokio::time::timeout(Duration::from_millis(900), status.wait_for(working)).await;
+        drop(shown.expect("recovery"));
+    }
 }
 
 #[tokio::test]
@@ -913,4 +931,127 @@ async fn the_token_reaches_no_file_and_no_reply() {
         }
     }
     assert!(!format!("{:?}", rig.replies()).contains("secret_part"));
+}
+
+#[tokio::test]
+async fn words_that_are_not_the_senders_own_are_logged_only() {
+    let rig = Rig::with_group().await;
+    rig.host.set(CONV, vec![question("q1", &["Local"])]);
+    until("the question in both chats", || rig.replies().len() == 2).await;
+    for (extra, origin) in [
+        (json!({ "via_bot": inline_bot() }), "via_bot"),
+        (json!({ "sender_chat": group() }), "sender_chat"),
+    ] {
+        for (chat, id, text) in [
+            (dm(ANA), ANA, "1"),
+            (dm(ANA), ANA, "/agent 1"),
+            (dm(ANA), ANA, "/cancel"),
+            (dm(ANA), ANA, "/help"),
+            (group(), GROUP, "/agent 1"),
+        ] {
+            let mut update = rig.message(chat, user(ANA), extra.clone());
+            update["message"]["text"] = text.into();
+            rig.deliver(update).await;
+            let log = rig.log(id).await;
+            let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                (&last["text"], &last["origin"]),
+                (&json!(text), &json!(origin))
+            );
+        }
+    }
+    assert!(rig.sent().is_empty());
+    assert_eq!(rig.replies().len(), 2, "no answer to any of it");
+}
+
+#[tokio::test]
+async fn a_tap_does_not_depend_on_how_its_message_was_sent() {
+    let rig = Rig::with_group().await;
+    let button = rig.ask(vec![question("q1", &["Local"])]).await.remove(0);
+    rig.deliver(json!({
+        "update_id": rig.id(),
+        "callback_query": {
+            "id": "cb", "from": user(ANA), "data": button,
+            "message": {
+                "message_id": 5001, "date": 0, "chat": group(), "from": inline_bot(),
+                "via_bot": inline_bot(), "sender_chat": group(),
+            },
+        },
+    }))
+    .await;
+    assert_eq!(rig.sent().len(), 1);
+    assert!(!rig.log(GROUP).await.contains("via_bot"));
+}
+
+const OLD_GROUP: i64 = -70;
+
+/// The two announcements of `OLD_GROUP` becoming `GROUP`.
+fn migrations() -> [(Value, Value); 2] {
+    let old = json!({ "id": OLD_GROUP, "type": "group", "title": "Ops" });
+    [
+        (old, json!({ "migrate_to_chat_id": GROUP })),
+        (group(), json!({ "migrate_from_chat_id": OLD_GROUP })),
+    ]
+}
+
+#[tokio::test]
+async fn a_group_is_followed_when_it_becomes_a_supergroup() {
+    for order in [[0, 1], [1, 0]] {
+        let rig = Rig::with_ana().await;
+        rig.bot.set_chat_enabled(OLD_GROUP, true).await.unwrap();
+        rig.bot.bind_chat(OLD_GROUP, OWNER, CONV).await.unwrap();
+        for index in order {
+            let (chat, extra) = migrations()[index].clone();
+            rig.deliver(rig.message(chat, user(EVE), extra)).await;
+            let binding = rig.bot.shared().unwrap().binding(GROUP).await;
+            assert_eq!(binding.unwrap().conversation, CONV);
+        }
+        let chats = rig.bot.chats().await.unwrap();
+        assert!(chats.iter().all(|chat| chat.id != OLD_GROUP), "{chats:?}");
+        rig.says(group(), ANA, "/agent do it").await;
+        assert_eq!(rig.sent().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_migration_never_opens_or_overwrites_a_chat() {
+    let rig = Rig::with_group().await;
+    rig.host.set("conv2", vec![]);
+    // Not enabled: the new group is not either.
+    let other = json!({ "id": -80, "type": "supergroup", "title": "x" });
+    rig.bot.set_chat_enabled(-71, true).await.unwrap();
+    rig.bot.set_chat_enabled(-71, false).await.unwrap();
+    for old in [-71, -72] {
+        let extra = json!({ "migrate_from_chat_id": old });
+        rig.deliver(rig.message(other.clone(), user(EVE), extra))
+            .await;
+    }
+    // Not groups, or not what a migration looks like.
+    for (chat, extra) in [
+        (other.clone(), json!({ "migrate_from_chat_id": ANA })),
+        (dm(ANA), json!({ "migrate_to_chat_id": -80 })),
+        (group(), json!({ "migrate_to_chat_id": -80 })),
+        (
+            json!({ "id": GROUP, "type": "group" }),
+            json!({ "migrate_to_chat_id": EVE }),
+        ),
+    ] {
+        rig.deliver(rig.message(chat, user(EVE), extra)).await;
+    }
+    let shared = rig.bot.shared().unwrap();
+    {
+        let mut settings = shared.settings.lock().await;
+        let settings = settings.get();
+        assert!(!settings.chats.contains_key("-80"));
+        assert!(!settings.chats.contains_key(&EVE.to_string()));
+        assert!(settings.is_enabled(ANA) && settings.is_enabled(GROUP));
+    }
+    // The new id has settings of its own.
+    rig.bot.set_chat_enabled(OLD_GROUP, true).await.unwrap();
+    rig.bot.bind_chat(OLD_GROUP, OWNER, "conv2").await.unwrap();
+    for (chat, extra) in migrations() {
+        rig.deliver(rig.message(chat, user(EVE), extra)).await;
+    }
+    assert_eq!(shared.binding(GROUP).await.unwrap().conversation, CONV);
+    assert!(shared.binding(OLD_GROUP).await.is_none());
 }

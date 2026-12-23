@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Telegram's limit on [`Button::callback_data`], in bytes; at least one.
 pub const CALLBACK_DATA_MAX_BYTES: usize = 64;
@@ -190,32 +190,79 @@ pub struct Message {
     pub thread_id: Option<i64>,
     /// Whether it carries content other than `text` and `caption`.
     pub has_media: bool,
+    /// The kind of that content; set exactly when `has_media` is.
+    pub media: Option<MediaKind>,
     pub is_forwarded: bool,
+    /// Whether an inline bot wrote it. `from` is the user who picked it.
+    pub via_bot: bool,
+    /// Whether it was sent as a chat: by an anonymous admin, as a channel, or
+    /// by a linked channel. `from` is then a placeholder.
+    pub has_sender_chat: bool,
+    /// On the last message of a group that became this supergroup.
+    pub migrate_to_chat_id: Option<i64>,
+    /// On the first message of a supergroup that was this group.
+    pub migrate_from_chat_id: Option<i64>,
 }
 
-/// Fields of `Message` whose presence makes [`Message::has_media`] true.
-/// Service messages are not listed.
-const MEDIA_FIELDS: &[&str] = &[
-    "animation",
-    "audio",
-    "checklist",
-    "contact",
-    "dice",
-    "document",
-    "game",
-    "live_photo",
-    "location",
-    "paid_media",
-    "photo",
-    "poll",
-    "rich_message",
-    "sticker",
-    "story",
-    "venue",
-    "video",
-    "video_note",
-    "voice",
-    "widget",
+impl Message {
+    /// Whether the sender wrote this themselves, rather than passing on what
+    /// someone else wrote or posting as a chat.
+    pub fn is_senders_own(&self) -> bool {
+        !self.is_forwarded && !self.via_bot && !self.has_sender_chat
+    }
+}
+
+/// What a message carries besides text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    Voice,
+    Document,
+    Sticker,
+    Other,
+}
+
+impl MediaKind {
+    /// The name chat logs use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Image => "image",
+            MediaKind::Video => "video",
+            MediaKind::Audio => "audio",
+            MediaKind::Voice => "voice",
+            MediaKind::Document => "document",
+            MediaKind::Sticker => "sticker",
+            MediaKind::Other => "other",
+        }
+    }
+}
+
+/// Fields of `Message` that hold content, and what they are; the first one
+/// present decides. Service messages are not listed.
+const MEDIA_FIELDS: &[(&str, MediaKind)] = &[
+    // An animation also fills `document`.
+    ("animation", MediaKind::Video),
+    ("audio", MediaKind::Audio),
+    ("document", MediaKind::Document),
+    ("live_photo", MediaKind::Image),
+    ("photo", MediaKind::Image),
+    ("sticker", MediaKind::Sticker),
+    ("video", MediaKind::Video),
+    ("video_note", MediaKind::Video),
+    ("voice", MediaKind::Voice),
+    ("checklist", MediaKind::Other),
+    ("contact", MediaKind::Other),
+    ("dice", MediaKind::Other),
+    ("game", MediaKind::Other),
+    ("location", MediaKind::Other),
+    ("paid_media", MediaKind::Other),
+    ("poll", MediaKind::Other),
+    ("rich_message", MediaKind::Other),
+    ("story", MediaKind::Other),
+    ("venue", MediaKind::Other),
+    ("widget", MediaKind::Other),
 ];
 
 impl TryFrom<Value> for Message {
@@ -236,9 +283,17 @@ impl TryFrom<Value> for Message {
             caption: Option<String>,
             reply_to_message: Option<Reply>,
             message_thread_id: Option<i64>,
+            migrate_to_chat_id: Option<i64>,
+            migrate_from_chat_id: Option<i64>,
         }
-        let has_media = MEDIA_FIELDS.iter().any(|field| value.get(field).is_some());
+        let media = MEDIA_FIELDS
+            .iter()
+            .find(|(field, _)| value.get(field).is_some())
+            .map(|(_, kind)| *kind);
+        // Presence is enough, whatever the fields look like inside.
         let is_forwarded = value.get("forward_origin").is_some();
+        let via_bot = value.get("via_bot").is_some();
+        let has_sender_chat = value.get("sender_chat").is_some();
         let raw: Raw = serde_json::from_value(value)?;
         Ok(Message {
             message_id: raw.message_id,
@@ -249,8 +304,13 @@ impl TryFrom<Value> for Message {
             caption: raw.caption,
             reply_to: raw.reply_to_message.map(|reply| reply.message_id),
             thread_id: raw.message_thread_id,
-            has_media,
+            has_media: media.is_some(),
+            media,
             is_forwarded,
+            via_bot,
+            has_sender_chat,
+            migrate_to_chat_id: raw.migrate_to_chat_id,
+            migrate_from_chat_id: raw.migrate_from_chat_id,
         })
     }
 }
@@ -672,6 +732,7 @@ const UPDATE_QUEUE: usize = 16;
 pub struct Poller {
     updates: mpsc::Receiver<Result<Update, ApiError>>,
     confirmed: std_mpsc::Sender<i64>,
+    healthy: watch::Receiver<bool>,
 }
 
 impl Poller {
@@ -679,12 +740,23 @@ impl Poller {
     pub fn spawn(client: ApiClient, config: PollConfig) -> std::io::Result<Self> {
         let (update_tx, updates) = mpsc::channel(UPDATE_QUEUE);
         let (confirmed, confirmed_rx) = std_mpsc::channel();
+        let (healthy_tx, healthy) = watch::channel(true);
         // Not `spawn_blocking`: a runtime waits for those on shutdown, which
         // here would take as long as the poll in flight.
         std::thread::Builder::new()
             .name("telegram-poll".to_string())
-            .spawn(move || poll(&client, &config, &update_tx, &confirmed_rx))?;
-        Ok(Poller { updates, confirmed })
+            .spawn(move || poll(&client, &config, &update_tx, &confirmed_rx, &healthy_tx))?;
+        Ok(Poller {
+            updates,
+            confirmed,
+            healthy,
+        })
+    }
+
+    /// Whether the latest poll succeeded, one without updates included. It
+    /// turns false before [`recv`](Self::recv) returns the failure.
+    pub fn healthy(&self) -> watch::Receiver<bool> {
+        self.healthy.clone()
     }
 
     /// The next update, or a failed poll. Failures are retried after a delay,
@@ -708,7 +780,11 @@ fn poll(
     config: &PollConfig,
     updates: &mpsc::Sender<Result<Update, ApiError>>,
     confirmed: &std_mpsc::Receiver<i64>,
+    healthy: &watch::Sender<bool>,
 ) {
+    let set_healthy = |now: bool| {
+        healthy.send_if_modified(|was| std::mem::replace(was, now) != now);
+    };
     let wait = config.wait.max(Duration::from_secs(1));
     let mut offset = None;
     let mut backoff = config.retry_min;
@@ -724,6 +800,7 @@ fn poll(
                     delay = delay.max(*wait);
                 }
                 let fatal = error == ApiError::Unauthorized;
+                set_healthy(false);
                 if updates.blocking_send(Err(error)).is_err() || fatal {
                     return;
                 }
@@ -743,6 +820,7 @@ fn poll(
                 continue;
             }
         };
+        set_healthy(true);
         backoff = config.retry_min;
         // The offset has done its work once a poll succeeds. Keeping it would
         // skip updates after a quiet week, when Telegram restarts the ids
@@ -1331,6 +1409,67 @@ mod tests {
         assert_eq!(server.request().1["offset"], 2);
     }
 
+    #[test]
+    fn message_origins_kinds_and_migrations_are_read() {
+        let read = |field: &str, value: Value| -> Message {
+            let mut message = message(1)["message"].take();
+            message[field] = value;
+            serde_json::from_value(message).unwrap()
+        };
+        assert!(read("text", json!("hi")).is_senders_own());
+        // By presence: a shape this client does not know still counts.
+        assert!(read("via_bot", json!(7)).via_bot);
+        assert!(read("sender_chat", json!({})).has_sender_chat);
+        for field in ["via_bot", "sender_chat", "forward_origin"] {
+            assert!(!read(field, json!({})).is_senders_own(), "{field}");
+        }
+        for (field, kind) in [
+            ("photo", "image"),
+            ("video_note", "video"),
+            ("audio", "audio"),
+            ("voice", "voice"),
+            ("document", "document"),
+            ("sticker", "sticker"),
+            ("poll", "other"),
+        ] {
+            let message = read(field, json!({}));
+            assert!(message.has_media);
+            assert_eq!(message.media.unwrap().as_str(), kind);
+        }
+        let mut gif = message(1)["message"].take();
+        gif["document"] = json!({});
+        gif["animation"] = json!({});
+        let gif: Message = serde_json::from_value(gif).unwrap();
+        assert_eq!(gif.media, Some(MediaKind::Video));
+        assert_eq!(read("text", json!("hi")).media, None);
+        let to = read("migrate_to_chat_id", json!(-1_001_i64));
+        assert_eq!(to.migrate_to_chat_id, Some(-1_001));
+        let from = read("migrate_from_chat_id", json!(-7));
+        assert_eq!(from.migrate_from_chat_id, Some(-7));
+    }
+
+    #[tokio::test]
+    async fn an_empty_poll_restores_health_and_confirms_nothing() {
+        let server = FakeServer::new(vec![
+            ok(json!([message(5)])),
+            failed(500, "Internal", json!({})),
+            ok(json!([])),
+            Reply::Hang,
+        ]);
+        let mut poller = Poller::spawn(server.client(), quick()).unwrap();
+        let mut healthy = poller.healthy();
+        assert_eq!(next(&mut poller).await.unwrap().unwrap().update_id, 5);
+        poller.confirm(5);
+        assert!(next(&mut poller).await.unwrap().is_err());
+        let recovered = healthy.wait_for(|healthy| *healthy);
+        drop(tokio::time::timeout(PATIENCE, recovered).await.unwrap());
+        let offsets: Vec<Value> = (0..4)
+            .map(|_| server.request().1["offset"].clone())
+            .collect();
+        // The failed poll's offset is sent again; the empty one had it applied.
+        assert_eq!(offsets, [json!(null), json!(6), json!(6), json!(null)]);
+    }
+
     #[tokio::test]
     async fn surplus_confirmations_do_not_shorten_the_retry_delay() {
         let server = FakeServer::new(vec![failed(500, "Internal", json!({})), Reply::Hang]);
@@ -1401,8 +1540,15 @@ mod tests {
                 retry_min: retry,
                 ..quick()
             };
-            let thread =
-                std::thread::spawn(move || poll(&client, &config, &update_tx, &confirmed_rx));
+            let thread = std::thread::spawn(move || {
+                poll(
+                    &client,
+                    &config,
+                    &update_tx,
+                    &confirmed_rx,
+                    &watch::Sender::new(true),
+                )
+            });
             assert!(updates.blocking_recv().is_some());
             confirmed.send(99).unwrap();
             drop((updates, confirmed));
