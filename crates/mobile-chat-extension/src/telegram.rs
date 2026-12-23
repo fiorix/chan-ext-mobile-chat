@@ -18,7 +18,7 @@ use bridge_core::host::Host;
 use serde_json::{Value, json};
 use telegram_bridge::enroll::CODE_LIFETIME_SECS;
 use telegram_bridge::token::TOKEN_FILE;
-use telegram_bridge::{Bot, BotConfig, Status};
+use telegram_bridge::{Bot, BotConfig, ChatInfo, Status};
 use tokio::sync::{Mutex, watch};
 
 use crate::{AppState, Tenant};
@@ -40,6 +40,11 @@ pub(crate) struct Telegram {
     /// can tell whether a link it shows is still the live one. Changed only
     /// with `changing` held.
     enrollment: watch::Sender<Option<String>>,
+    /// Held while a binding is changed from here, so that a take-over undoes
+    /// the binding it was checked against.
+    binding: Mutex<()>,
+    /// Keeps [`binding_id`](Self::binding_id) opaque.
+    secret: String,
 }
 
 impl Telegram {
@@ -80,6 +85,8 @@ impl Telegram {
             failure,
             changing: Mutex::default(),
             enrollment: watch::Sender::default(),
+            binding: Mutex::default(),
+            secret: crate::model::new_id(),
         })
     }
 
@@ -241,12 +248,14 @@ impl Telegram {
     }
 
     /// `telegram_chats`: every chat, with the bound conversation only when it
-    /// belongs to the asking tenant.
+    /// belongs to the asking tenant. For another tenant's there is
+    /// `binding_id`, to name in a `take_over`.
     pub(crate) async fn chats(&self, tenant: &Tenant) -> Result<Value> {
         let mut chats = Vec::new();
         for chat in self.bot.chats().await? {
             let ours = chat.owner.as_deref() == Some(tenant.runtime.owner.as_str());
             let elsewhere = chat.conversation.is_some() && !ours;
+            let binding_id = elsewhere.then(|| self.binding_id(&chat));
             let mut chat = json!(chat);
             if let Some(fields) = chat.as_object_mut() {
                 fields.remove("owner");
@@ -254,25 +263,53 @@ impl Telegram {
                     fields.insert("conversation".into(), Value::Null);
                 }
                 fields.insert("bound_elsewhere".into(), json!(elsewhere));
+                fields.insert("binding_id".into(), json!(binding_id));
             }
             chats.push(chat);
         }
         Ok(json!({"chats": chats}))
     }
 
+    /// Names a chat's binding without telling whose it is or to what.
+    fn binding_id(&self, chat: &ChatInfo) -> String {
+        let bound = json!([self.secret, chat.id, chat.owner, chat.conversation]);
+        crate::model::digest(bound.to_string().as_bytes())
+    }
+
+    /// Undo another workspace's binding if it is still the one the operator
+    /// confirmed. Any other stays, and refuses the change that follows. Call
+    /// with `binding` held until that change is made.
+    async fn take_over(&self, chat_id: i64, seen: Option<&str>) -> Result<()> {
+        let Some(seen) = seen else { return Ok(()) };
+        let chats = self.bot.chats().await?;
+        let Some(chat) = chats
+            .iter()
+            .find(|chat| chat.id == chat_id && self.binding_id(chat) == seen)
+        else {
+            return Ok(());
+        };
+        match &chat.owner {
+            Some(owner) => self.bot.unbind_chat_unless_taken(chat_id, owner).await,
+            // Written into the settings by hand; it belongs to nobody.
+            None => self.bot.unbind_chat(chat_id).await,
+        }
+    }
+
     /// `telegram_set_chat`: disabling also unbinds, which like the other
-    /// changes to a binding is refused for another workspace's unless the
-    /// request says to take it over.
+    /// changes to a binding is refused for another workspace's unless
+    /// `take_over` names it.
     pub(crate) async fn set_chat(
         &self,
         tenant: &Tenant,
         chat_id: i64,
         enabled: bool,
-        take_over: bool,
+        take_over: Option<&str>,
     ) -> Result<Value> {
-        if enabled || take_over {
-            self.bot.set_chat_enabled(chat_id, enabled).await?;
+        if enabled {
+            self.bot.set_chat_enabled(chat_id, true).await?;
         } else {
+            let _binding = self.binding.lock().await;
+            self.take_over(chat_id, take_over).await?;
             let owner = &tenant.runtime.owner;
             self.bot.disable_chat_unless_taken(chat_id, owner).await?;
         }
@@ -286,17 +323,14 @@ impl Telegram {
         tenant: &Tenant,
         chat_id: i64,
         conversation: &str,
-        take_over: bool,
+        take_over: Option<&str>,
     ) -> Result<Value> {
         tenant.get(conversation)?;
-        let owner = &tenant.runtime.owner;
-        if take_over {
-            self.bot.bind_chat(chat_id, owner, conversation).await?;
-        } else {
-            self.bot
-                .bind_chat_unless_taken(chat_id, owner, conversation)
-                .await?;
-        }
+        let _binding = self.binding.lock().await;
+        self.take_over(chat_id, take_over).await?;
+        self.bot
+            .bind_chat_unless_taken(chat_id, &tenant.runtime.owner, conversation)
+            .await?;
         Ok(json!({"chat_id": chat_id, "conversation": conversation}))
     }
 
@@ -304,14 +338,12 @@ impl Telegram {
         &self,
         tenant: &Tenant,
         chat_id: i64,
-        take_over: bool,
+        take_over: Option<&str>,
     ) -> Result<Value> {
-        if take_over {
-            self.bot.unbind_chat(chat_id).await?;
-        } else {
-            let owner = &tenant.runtime.owner;
-            self.bot.unbind_chat_unless_taken(chat_id, owner).await?;
-        }
+        let _binding = self.binding.lock().await;
+        self.take_over(chat_id, take_over).await?;
+        let owner = &tenant.runtime.owner;
+        self.bot.unbind_chat_unless_taken(chat_id, owner).await?;
         Ok(json!({"chat_id": chat_id, "conversation": null}))
     }
 

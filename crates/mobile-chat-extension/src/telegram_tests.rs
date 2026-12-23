@@ -291,6 +291,7 @@ async fn a_binding_belongs_to_the_socket_that_made_it() {
     let ours = setup.ask(list.clone()).await.unwrap();
     assert_eq!(ours["chats"][0]["conversation"], "conversation");
     assert_eq!(ours["chats"][0]["bound_elsewhere"], false);
+    assert_eq!(ours["chats"][0]["binding_id"], Value::Null);
     let theirs = setup.ask_as(&other, list).await.unwrap();
     assert_eq!(theirs["chats"][0]["conversation"], Value::Null);
     assert_eq!(theirs["chats"][0]["bound_elsewhere"], true);
@@ -491,10 +492,22 @@ async fn an_expired_or_stopped_link_has_no_id() {
 /// A second workspace with a conversation of its own, `theirs`.
 async fn other_with_conversation(setup: &Setup) -> Arc<Tenant> {
     let other = setup.other_tenant().await;
+    create(&other, "theirs").await;
     other
+}
+
+/// How `tenant` names the binding it is shown.
+async fn seen_by(setup: &Setup, tenant: &Arc<Tenant>) -> Value {
+    let list = json!({"op": "telegram_chats"});
+    let chats = setup.ask_as(tenant, list).await.unwrap();
+    chats["chats"][0]["binding_id"].clone()
+}
+
+async fn create(tenant: &Arc<Tenant>, id: &str) {
+    tenant
         .create(
-            "theirs".into(),
-            "create".into(),
+            id.into(),
+            format!("create-{id}"),
             "codex".into(),
             "Other work".into(),
             None,
@@ -506,13 +519,13 @@ async fn other_with_conversation(setup: &Setup) -> Arc<Tenant> {
         )
         .await
         .unwrap();
-    other
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_workspaces_binding_is_only_undone_when_told_to() {
     let setup = Setup::connected().await;
     let other = other_with_conversation(&setup).await;
+    create(&setup.fixture.tenant, "second").await;
     let enable = json!({"op": "telegram_set_chat", "chat_id": GROUP, "enabled": true});
     let ours = json!({"op": "telegram_bind", "chat_id": GROUP, "conversation_id": "conversation"});
     for request in [
@@ -535,8 +548,20 @@ async fn another_workspaces_binding_is_only_undone_when_told_to() {
         setup.ask_as(&other, enable.clone()).await.unwrap();
         assert_eq!(bound().await, before);
 
+        // The binding that was confirmed is gone: this is a newer one.
+        let second = json!({
+            "op": "telegram_bind", "chat_id": GROUP, "conversation_id": "second",
+        });
         let mut confirmed = request;
-        confirmed["take_over"] = json!(true);
+        confirmed["take_over"] = seen_by(&setup, &other).await;
+        assert!(confirmed["take_over"].is_string());
+        setup.ask(second).await.unwrap();
+        let newer = bound().await;
+        let error = setup.ask_as(&other, confirmed.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("another workspace"), "{error}");
+        assert_eq!(bound().await, newer, "{confirmed}");
+
+        confirmed["take_over"] = seen_by(&setup, &other).await;
         setup.ask_as(&other, confirmed.clone()).await.unwrap();
         assert_ne!(bound().await.1, before.1, "{confirmed}");
         // Back to nothing bound; its own binding needs no confirmation.

@@ -2169,7 +2169,9 @@ async function refreshTelegram() {
       receiveTelegramUsers(users);
       state.tgChats = chats;
       const asked = chats.find(({ id }) => id === state.tgConfirm?.chat_id);
-      if (!asked?.bound_elsewhere) state.tgConfirm = null;
+      // A confirmation is about the binding that was there when it was asked.
+      if (!asked?.binding_id || asked.binding_id !== state.tgConfirm.seen)
+        state.tgConfirm = null;
     } while (state.tgReload);
   } catch (error) {
     notice(error.message);
@@ -2611,7 +2613,7 @@ function telegramChat(chat) {
 // server refuses it without `take_over`, however old this page's list is.
 async function telegramChange(chat, op, args = {}) {
   if (chat.bound_elsewhere && args.enabled !== true) {
-    state.tgConfirm = { chat_id: chat.id, op, args };
+    state.tgConfirm = { chat_id: chat.id, op, args, seen: chat.binding_id };
     renderTelegram();
     telegramFocus(`keep-${chat.id}`);
     return;
@@ -2620,7 +2622,7 @@ async function telegramChange(chat, op, args = {}) {
   await refreshTelegram();
 }
 
-function telegramConfirm(chat, { op, args }) {
+function telegramConfirm(chat, { op, args, seen }) {
   const box = document.createElement("div");
   box.className = "tg-box";
   const effect = {
@@ -2644,7 +2646,7 @@ function telegramConfirm(chat, { op, args }) {
   const keep = telegramButton(`keep-${chat.id}`, "Keep it", async () => close());
   const take = telegramButton(`take-${chat.id}`, "Disconnect it there", async () => {
     close();
-    await request(op, { chat_id: chat.id, ...args, take_over: true });
+    await request(op, { chat_id: chat.id, ...args, take_over: seen });
     await refreshTelegram();
   });
   for (const button of [keep, take])

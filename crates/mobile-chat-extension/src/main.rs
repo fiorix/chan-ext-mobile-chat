@@ -589,24 +589,24 @@ enum ClientAction {
     TelegramSetChat {
         chat_id: i64,
         enabled: bool,
-        /// Also when that undoes another workspace's binding.
+        /// The `binding_id` of another workspace's binding to undo.
         #[serde(default)]
-        take_over: bool,
+        take_over: Option<String>,
     },
     #[cfg(feature = "telegram")]
     TelegramBind {
         chat_id: i64,
         conversation_id: String,
-        /// Also when that undoes another workspace's binding.
+        /// The `binding_id` of another workspace's binding to undo.
         #[serde(default)]
-        take_over: bool,
+        take_over: Option<String>,
     },
     #[cfg(feature = "telegram")]
     TelegramUnbind {
         chat_id: i64,
-        /// Also when that undoes another workspace's binding.
+        /// The `binding_id` of another workspace's binding to undo.
         #[serde(default)]
-        take_over: bool,
+        take_over: Option<String>,
     },
     /// Accept that the bot changed to the one with this id.
     #[cfg(feature = "telegram")]
@@ -869,7 +869,7 @@ async fn handle_client(
             take_over,
         } => {
             telegram()?
-                .set_chat(tenant, chat_id, enabled, take_over)
+                .set_chat(tenant, chat_id, enabled, take_over.as_deref())
                 .await
         }
         #[cfg(feature = "telegram")]
@@ -879,12 +879,14 @@ async fn handle_client(
             take_over,
         } => {
             telegram()?
-                .bind(tenant, chat_id, &conversation_id, take_over)
+                .bind(tenant, chat_id, &conversation_id, take_over.as_deref())
                 .await
         }
         #[cfg(feature = "telegram")]
         ClientAction::TelegramUnbind { chat_id, take_over } => {
-            telegram()?.unbind(tenant, chat_id, take_over).await
+            telegram()?
+                .unbind(tenant, chat_id, take_over.as_deref())
+                .await
         }
         #[cfg(feature = "telegram")]
         ClientAction::TelegramAcknowledgeBot { bot_id } => {

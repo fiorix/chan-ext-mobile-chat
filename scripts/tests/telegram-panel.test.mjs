@@ -319,7 +319,7 @@ test("a link is shown only while the server says it is the live one", async () =
 });
 
 test("undoing another workspace's binding is asked about in place", async () => {
-  const elsewhere = { ...group, bound_elsewhere: true };
+  const elsewhere = { ...group, bound_elsewhere: true, binding_id: "b1" };
   const panel = load({ users: [ana], chats: [elsewhere] });
   await panel.show(connected);
   const changes = () =>
@@ -349,7 +349,7 @@ test("undoing another workspace's binding is asked about in place", async () => 
     assert.deepEqual(changes().at(-1), {
       ...request,
       chat_id: -1001,
-      take_over: true,
+      take_over: "b1",
     });
     assert.equal(panel.body.key("take--1001"), undefined);
   }
@@ -362,6 +362,13 @@ test("undoing another workspace's binding is asked about in place", async () => 
   panel.server.chats = [elsewhere];
   await panel.refreshTelegram();
   assert.equal(panel.body.key("take--1001"), undefined, "not asked again by itself");
+
+  await panel.press("enable--1001");
+  await panel.refreshTelegram();
+  assert.ok(panel.body.key("take--1001"), "still about the same binding");
+  panel.server.chats = [{ ...elsewhere, binding_id: "b2" }];
+  await panel.refreshTelegram();
+  assert.equal(panel.body.key("take--1001"), undefined, "a newer binding");
 });
 
 test("the panel says that disabling disconnects", async () => {
