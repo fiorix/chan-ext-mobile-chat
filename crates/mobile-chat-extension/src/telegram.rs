@@ -33,8 +33,8 @@ pub(crate) struct Telegram {
     token_file: PathBuf,
     /// Why the bot could not start; `bot` is then a disabled stand-in.
     failure: Option<String>,
-    /// Held across every change made from here, so that a check and the change
-    /// it allows, or a link and its id, stay together.
+    /// Held while a link is made or ended, so that a link and its id stay
+    /// together.
     changing: Mutex<()>,
     /// Names the live enrollment link without being a secret, so every socket
     /// can tell whether a link it shows is still the live one. Changed only
@@ -236,7 +236,6 @@ impl Telegram {
     }
 
     pub(crate) async fn remove_user(&self, user_id: i64) -> Result<Value> {
-        let _changing = self.changing.lock().await;
         self.bot.remove_user(user_id).await?;
         self.users().await
     }
@@ -261,21 +260,9 @@ impl Telegram {
         Ok(json!({"chats": chats}))
     }
 
-    /// Refuse to undo another workspace's binding unless the request says to.
-    /// Call with `changing` held until the change is made.
-    async fn check_binding(&self, tenant: &Tenant, chat_id: i64, take_over: bool) -> Result<()> {
-        let elsewhere = self.bot.chats().await?.into_iter().any(|chat| {
-            chat.id == chat_id
-                && chat.conversation.is_some()
-                && chat.owner.as_deref() != Some(tenant.runtime.owner.as_str())
-        });
-        if elsewhere && !take_over {
-            bail!("This chat is bound in another workspace. Confirm in the panel to take it over.");
-        }
-        Ok(())
-    }
-
-    /// `telegram_set_chat`: disabling also unbinds.
+    /// `telegram_set_chat`: disabling also unbinds, which like the other
+    /// changes to a binding is refused for another workspace's unless the
+    /// request says to take it over.
     pub(crate) async fn set_chat(
         &self,
         tenant: &Tenant,
@@ -283,11 +270,12 @@ impl Telegram {
         enabled: bool,
         take_over: bool,
     ) -> Result<Value> {
-        let _changing = self.changing.lock().await;
-        if !enabled {
-            self.check_binding(tenant, chat_id, take_over).await?;
+        if enabled || take_over {
+            self.bot.set_chat_enabled(chat_id, enabled).await?;
+        } else {
+            let owner = &tenant.runtime.owner;
+            self.bot.disable_chat_unless_taken(chat_id, owner).await?;
         }
-        self.bot.set_chat_enabled(chat_id, enabled).await?;
         Ok(json!({"chat_id": chat_id, "enabled": enabled}))
     }
 
@@ -301,11 +289,14 @@ impl Telegram {
         take_over: bool,
     ) -> Result<Value> {
         tenant.get(conversation)?;
-        let _changing = self.changing.lock().await;
-        self.check_binding(tenant, chat_id, take_over).await?;
-        self.bot
-            .bind_chat(chat_id, &tenant.runtime.owner, conversation)
-            .await?;
+        let owner = &tenant.runtime.owner;
+        if take_over {
+            self.bot.bind_chat(chat_id, owner, conversation).await?;
+        } else {
+            self.bot
+                .bind_chat_unless_taken(chat_id, owner, conversation)
+                .await?;
+        }
         Ok(json!({"chat_id": chat_id, "conversation": conversation}))
     }
 
@@ -315,9 +306,12 @@ impl Telegram {
         chat_id: i64,
         take_over: bool,
     ) -> Result<Value> {
-        let _changing = self.changing.lock().await;
-        self.check_binding(tenant, chat_id, take_over).await?;
-        self.bot.unbind_chat(chat_id).await?;
+        if take_over {
+            self.bot.unbind_chat(chat_id).await?;
+        } else {
+            let owner = &tenant.runtime.owner;
+            self.bot.unbind_chat_unless_taken(chat_id, owner).await?;
+        }
         Ok(json!({"chat_id": chat_id, "conversation": null}))
     }
 

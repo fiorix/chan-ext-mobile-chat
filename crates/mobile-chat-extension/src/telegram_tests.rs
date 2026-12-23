@@ -232,6 +232,7 @@ async fn the_panel_can_enroll_enable_bind_and_undo_it_all() {
     };
     assert_eq!(seen(&chats)["enabled"], false);
     assert_eq!(seen(&chats)["name"], "Ops");
+    assert_eq!(seen(&chats)["allowed_speaker"], users["users"][0]);
 
     let bind = json!({"op": "telegram_bind", "chat_id": GROUP, "conversation_id": "conversation"});
     setup.ask(bind.clone()).await.expect_err("not enabled");
@@ -568,6 +569,26 @@ async fn of_two_workspaces_binding_at_once_one_is_refused() {
         assert_eq!(bound.iter().filter(|bound| **bound).count(), 1);
         setup.telegram.bot.unbind_chat(GROUP).await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_that_cannot_be_read_are_pushed_to_the_panel() {
+    let setup = Setup::connected().await;
+    let mut feed = setup.telegram.feed();
+    assert_eq!(feed.current()["settings_error"], Value::Null);
+    let path = setup.telegram.token_file.with_file_name("settings.json");
+    std::fs::write(&path, "{").unwrap();
+    // Not something an editor is still writing.
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+    let pushed = next(&mut feed).await;
+    assert_eq!(pushed["state"], "connected");
+    let error = pushed["settings_error"].as_str().unwrap();
+    assert!(error.contains("EOF while parsing"), "{error}");
+    let enable = json!({"op": "telegram_set_chat", "chat_id": GROUP, "enabled": true});
+    assert!(setup.ask(enable).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
 }
 
 #[tokio::test(flavor = "multi_thread")]

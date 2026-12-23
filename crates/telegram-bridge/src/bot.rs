@@ -134,8 +134,8 @@ pub struct ChatInfo {
     pub conversation: Option<String>,
     /// Unix time.
     pub last_seen: Option<i64>,
-    /// For a group that is not in the settings: the latest allowed user who
-    /// wrote there. Anyone can add the bot to a group and name it after
+    /// For a group that is not enabled: the latest allowed user who wrote there
+    /// since the start. Anyone can add the bot to a group and name it after
     /// another, so one without this may not be what it seems.
     pub allowed_speaker: Option<AllowedUserInfo>,
 }
@@ -542,7 +542,9 @@ impl Bot {
                 enabled: chat.record,
                 owner: chat.owner,
                 conversation: chat.conversation,
-                allowed_speaker: None,
+                allowed_speaker: lock(&shared.seen)
+                    .get(id)
+                    .and_then(|group| user_info(&allow, group.allowed_user?)),
             });
         }
         chats.sort_by_key(recency);
@@ -557,13 +559,7 @@ impl Bot {
     pub async fn set_chat_enabled(&self, chat_id: i64, enabled: bool) -> Result<()> {
         let shared = self.shared()?;
         if !enabled {
-            let saved = shared
-                .settings
-                .lock()
-                .await
-                .update_regardless(move |doc| doc.close_chat(chat_id));
-            shared.changed();
-            return saved;
+            return self.disable_chat(chat_id, None).await;
         }
         let allowed = |doc: &Settings| chat_id < 0 || doc.allows_id(chat_id);
         let refusal = "This is not an allowed user. Enroll them with a link first.";
@@ -592,10 +588,49 @@ impl Bot {
         Ok(())
     }
 
+    /// Disable and unbind a chat, unless an owner other than `owner` bound it.
+    /// The check and the change are one step, which a group moving to a new id
+    /// in the meantime cannot get between.
+    pub async fn disable_chat_unless_taken(&self, chat_id: i64, owner: &str) -> Result<()> {
+        self.disable_chat(chat_id, Some(owner)).await
+    }
+
+    async fn disable_chat(&self, chat_id: i64, only_for: Option<&str>) -> Result<()> {
+        let shared = self.shared()?;
+        let mut settings = shared.settings.lock().await;
+        refuse_taken(settings.get(), chat_id, only_for)?;
+        let saved = settings.update_regardless(move |doc| doc.close_chat(chat_id));
+        drop(settings);
+        shared.changed();
+        saved
+    }
+
     /// Send a conversation's output to an enabled chat and that chat's
     /// commands to the conversation, starting from now: of what the agent said
-    /// before, only questions that still wait for an answer are sent. In a group everyone sees the output.
+    /// before, only questions that still wait for an answer are sent. In a
+    /// group everyone sees the output. Replaces any other binding.
     pub async fn bind_chat(&self, chat_id: i64, owner: &str, conversation: &str) -> Result<()> {
+        self.bind(chat_id, owner, conversation, None).await
+    }
+
+    /// [`bind_chat`](Self::bind_chat), unless another owner bound the chat; see
+    /// [`disable_chat_unless_taken`](Self::disable_chat_unless_taken).
+    pub async fn bind_chat_unless_taken(
+        &self,
+        chat_id: i64,
+        owner: &str,
+        conversation: &str,
+    ) -> Result<()> {
+        self.bind(chat_id, owner, conversation, Some(owner)).await
+    }
+
+    async fn bind(
+        &self,
+        chat_id: i64,
+        owner: &str,
+        conversation: &str,
+        only_for: Option<&str>,
+    ) -> Result<()> {
         let shared = self.shared()?;
         let cursor = match shared.host.resolve(owner, conversation).await {
             Resolved::Found(view) => Some(primed_cursor_with_questions(view.entries.iter())),
@@ -607,6 +642,7 @@ impl Bot {
         };
         let key = chat_id.to_string();
         let mut settings = shared.settings.lock().await;
+        refuse_taken(settings.get(), chat_id, only_for)?;
         if !settings.get().is_enabled(chat_id) {
             bail!("Enable this chat before binding it.");
         }
@@ -631,12 +667,21 @@ impl Bot {
 
     /// Undo [`bind_chat`](Self::bind_chat). The chat stays enabled.
     pub async fn unbind_chat(&self, chat_id: i64) -> Result<()> {
+        self.unbind(chat_id, None).await
+    }
+
+    /// [`unbind_chat`](Self::unbind_chat), unless another owner bound the chat;
+    /// see [`disable_chat_unless_taken`](Self::disable_chat_unless_taken).
+    pub async fn unbind_chat_unless_taken(&self, chat_id: i64, owner: &str) -> Result<()> {
+        self.unbind(chat_id, Some(owner)).await
+    }
+
+    async fn unbind(&self, chat_id: i64, only_for: Option<&str>) -> Result<()> {
         let shared = self.shared()?;
-        let saved = shared
-            .settings
-            .lock()
-            .await
-            .clear_binding(&chat_id.to_string());
+        let mut settings = shared.settings.lock().await;
+        refuse_taken(settings.get(), chat_id, only_for)?;
+        let saved = settings.clear_binding(&chat_id.to_string());
+        drop(settings);
         shared.changed();
         saved
     }
@@ -668,6 +713,14 @@ impl Drop for Bot {
             task.abort();
         }
     }
+}
+
+/// With an owner, an error if a different one bound the chat.
+fn refuse_taken(settings: &Settings, chat_id: i64, only_for: Option<&str>) -> Result<()> {
+    if only_for.is_some_and(|owner| settings.is_taken(chat_id, owner)) {
+        bail!("This chat is bound in another workspace.");
+    }
+    Ok(())
 }
 
 /// Whether this bot sent any of a question here.

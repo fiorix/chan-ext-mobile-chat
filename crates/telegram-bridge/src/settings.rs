@@ -104,6 +104,13 @@ impl Settings {
             .is_some_and(|chat| chat.record)
     }
 
+    /// Whether a chat is bound by another owner than this one.
+    pub fn is_taken(&self, chat_id: i64, owner: &str) -> bool {
+        self.chats
+            .get(&chat_id.to_string())
+            .is_some_and(|chat| chat.conversation.is_some() && chat.owner.as_deref() != Some(owner))
+    }
+
     /// Allow a user and enable their private chat.
     pub fn enroll(&mut self, user_id: i64, label: String, now: i64) {
         self.allow

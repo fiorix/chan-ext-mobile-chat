@@ -373,9 +373,18 @@ async fn groups_with_an_allowed_user_are_listed_first() {
         let speaker = |chat: ChatInfo| (chat.id, chat.allowed_speaker.map(|user| user.id));
         chats.map(speaker).collect::<Vec<_>>()
     };
+    // Also for one that was enabled before.
+    rig.bot.set_chat_enabled(-7, true).await.unwrap();
+    rig.bot.set_chat_enabled(-7, false).await.unwrap();
+    assert!(listed().await.contains(&(-7, None)));
+    rig.says(other(-7), ANA, "hi").await;
+    assert!(listed().await.contains(&(-7, Some(ANA))));
+    rig.bot.set_chat_enabled(-7, true).await.unwrap();
+    assert!(listed().await.contains(&(-7, None)), "decided");
+
     let found = listed().await;
-    assert_eq!(found.len(), 3);
-    assert_eq!(found[2], (-6, None), "though it is the latest");
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[3], (-6, None), "though it is the latest");
     assert!(found.contains(&(-5, Some(ANA))));
     let changes = rig.bot.changes().unwrap();
     rig.says(other(-6), ANA, "hi").await;
@@ -1285,6 +1294,68 @@ async fn a_group_is_followed_when_it_becomes_a_supergroup() {
         rig.says(group(), ANA, "/agent do it").await;
         assert_eq!(rig.sent().len(), 1);
     }
+}
+
+/// `OLD_GROUP`, bound by someone else.
+async fn taken() -> Rig {
+    let rig = Rig::with_ana().await;
+    rig.bot.set_chat_enabled(OLD_GROUP, true).await.unwrap();
+    let shared = rig.bot.shared().unwrap();
+    let bind = |doc: &mut Settings| doc.bind_unprimed(OLD_GROUP, "other", CONV);
+    shared.settings.lock().await.update(bind).unwrap();
+    // Let the forwarders go idle, or one of them would be held instead.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig
+}
+
+#[tokio::test]
+async fn a_binding_that_arrives_with_a_migration_is_not_taken_over() {
+    for refuses in [true, false] {
+        let rig = taken().await;
+        let shared = rig.bot.shared().unwrap();
+        let reached = rig.host.hold_resolve();
+        let bind = async {
+            match refuses {
+                true => rig.bot.bind_chat_unless_taken(GROUP, OWNER, CONV).await,
+                false => rig.bot.bind_chat(GROUP, OWNER, CONV).await,
+            }
+        };
+        // Free when the bind starts, someone else's when it is made.
+        assert!(!shared.settings.lock().await.get().is_taken(GROUP, OWNER));
+        let (bound, ()) = tokio::join!(bind, async {
+            reached.notified().await;
+            shared.migrate_chat(OLD_GROUP, GROUP).await.unwrap();
+            rig.host.release();
+        });
+        let owner = shared.binding(GROUP).await.unwrap().owner;
+        assert_eq!(bound.is_err(), refuses);
+        assert_eq!(owner, if refuses { "other" } else { OWNER });
+    }
+}
+
+#[tokio::test]
+async fn only_its_owner_undoes_a_binding_unless_told_to() {
+    let rig = taken().await;
+    let shared = rig.bot.shared().unwrap();
+    let refused = [
+        rig.bot.unbind_chat_unless_taken(OLD_GROUP, OWNER).await,
+        rig.bot.disable_chat_unless_taken(OLD_GROUP, OWNER).await,
+    ];
+    for result in refused {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("another workspace")
+        );
+    }
+    assert_eq!(shared.binding(OLD_GROUP).await.unwrap().owner, "other");
+    let own = rig.bot.unbind_chat_unless_taken(OLD_GROUP, "other").await;
+    own.unwrap();
+    assert!(shared.binding(OLD_GROUP).await.is_none());
+    let free = rig.bot.disable_chat_unless_taken(OLD_GROUP, OWNER).await;
+    free.unwrap();
+    assert!(!shared.settings.lock().await.get().is_enabled(OLD_GROUP));
 }
 
 #[tokio::test]
