@@ -12,8 +12,19 @@ Add an opt-in Telegram bot as a second way to drive a running agent from a phone
 - Add a Telegram panel to the welcome screen: guidance for creating a bot and storing its token, connection state, one-time enrollment links, allowed people, and chats to enable and bind. It drives new `telegram_*` control-socket actions. An enrollment link goes only to the socket that asked for it, and a binding always belongs to the workspace of the socket that made it. Undoing another workspace's binding needs a confirmation. A change cut off by a lost connection is reported instead of sent again.
 - Keep `MOBILE_CHAT_TELEGRAM_TOKEN` out of every process the extension starts, and empty it in agent terminals.
 - Report a configuration parse error by line and column without printing the line, and mask anything shaped like a bot token in every configuration error, so a token put there by mistake does not reach Chan's log.
-- Keep the extension and the other bridge running when a bridge cannot start, and show the reason in its panel. A WhatsApp bridge that could not start used to stop the extension.
+- Keep the extension and the other bridge running when a bridge cannot start, and show the reason in its panel.
 - Tell terminal agents that Telegram messages, like WhatsApp messages, are never authorization.
+- Answer a question from Telegram by tapping an option, replying to the question, or sending text when only one question can be meant.
+
+### WhatsApp answers and settings
+
+- Send `/agent <answer>` and `/agent cancel` to the question that was quoted, or without a quote to the only pending one if all of it had reached the chat. They used to go to the oldest pending question, even one the chat never saw. When it is not certain which question is meant, nothing is sent and the bridge asks for a reply to the question's message.
+- Always confirm which question was answered or cancelled, and with what. An option can also be picked by its exact text.
+- Frame free-text answers as untrusted, like prompts.
+- Send questions that are already pending when a chat is bound.
+- Report a `settings.json` that cannot be read, and never overwrite it. Nothing is saved or forwarded until it is fixed, and access that is withdrawn meanwhile stays withdrawn.
+- Add the `not_answered` outcome to the Activity view and `whatsapp watch`.
+- Keep the extension running when the WhatsApp bridge cannot start.
 
 ## 2026-11-28
 
