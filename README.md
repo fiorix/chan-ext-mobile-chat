@@ -106,7 +106,7 @@ watch_events_per_chat = 200  # recent events the Activity view keeps per chat, i
 
 Native tool approvals must be answered in Mobile Chat using its approval buttons. WhatsApp can send prompts and ordinary question answers; a text message cannot approve a native tool request. Streamed fragments are withheld until the provider commits their text.
 
-The bridge is a `whatsapp-bridge` library crate linked into the binary behind the default-on `whatsapp` cargo feature; build with `--no-default-features` for a core-only build. A `[whatsapp]` section is unknown to a core-only binary, so keep it out of the config there. Keys here are read once at startup and take effect when Chan restarts; everything a person changes from the phone lives in the bridge's own `settings.json` and reloads live.
+The bridge is a `whatsapp-bridge` library crate linked into the binary behind the default-on `whatsapp` cargo feature; build with `--no-default-features` for a core-only build, or add `--features telegram` to that for one with only the [Telegram bridge](#telegram-bridge). A `[whatsapp]` section is unknown to a core-only binary, so keep it out of the config there. Keys here are read once at startup and take effect when Chan restarts; everything a person changes from the phone lives in the bridge's own `settings.json` and reloads live.
 
 The welcome screen's WhatsApp panel is the pairing surface: it shows the QR as inline SVG with a countdown to the next rotation, the raw payload in a copyable field, the `wa.me` deep link, and a Regenerate button. The panel drives the same control-socket actions a client can send by hand (`whatsapp_allowlist` reads the allowlist, `whatsapp_allow` changes it, and `whatsapp_trust_sender` pins a LID to a number): `whatsapp_pair` starts or restarts pairing, `whatsapp_unpair` stops the connection and deletes the local linked-device session (remove the device from the phone's Linked Devices list as well), and `whatsapp_status` pushes the status payload to every connected socket as codes rotate. The server hands out six refs per connection (60 seconds for the first, 20 for each of the other five); when they run out the bridge rebuilds the connection and a fresh code appears in the next push. `qr_svg` is the scan code, `qr_raw` the raw payload, and `qr_deep_link` a `wa.me` link openable from the phone's camera.
 
@@ -209,6 +209,86 @@ A chat whose forwarder is retrying an entry or waiting for a connection is marke
 Group names come from one `get_participating` query per linked session after connecting. It is not retried, its result stays in memory, and no query is ever made per message or per group, because that pattern risks a ban. A group stays labeled by its jid if the query fails.
 
 Every event has a monotonic sequence number. Control sockets receive events only after `whatsapp_watch` with `subscribe: true`, which the panel sends while the Activity view is open. `whatsapp_watch_backfill` returns events after a sequence number, or one chat's history, and reports `gap` when some are gone. Requests for the feed belong to their socket and are never replayed on the next one. The socket at `watch.sock` is bound only by the process holding the bridge lock, has mode 0600 inside the 0700 root, and accepts at most 8 clients from the same uid. It discards anything a client sends and reads only to notice the client leaving, which frees its slot at once. A client that stops reading is told it lagged or is dropped, and the bridge never waits for one.
+
+## Telegram bridge
+
+Drive an already running agent from a Telegram bot you own. Off by default, and independent of the WhatsApp bridge: either, both, or neither can run, and one failing does not stop the other or the extension.
+
+### Set up
+
+1. Turn the bridge on in `<chan-home>/mobile-chat.toml` and restart Chan:
+
+   ```toml
+   [telegram]
+   enabled = true            # default false; off means no directory, no lock, no network
+   root = "/optional/override"  # data root; default <chan-home>/mobile-chat/telegram
+   log_max_bytes = 1048576   # rotate log.jsonl when appending would pass this size; default 1 MiB
+   log_keep = 10             # rotated logs retained per chat; at least 1 is kept
+   reply_progress = true     # forward agent progress updates, not just final replies
+   command_max_age_secs = 300  # refuse messages older than this; at least 1
+   ```
+
+2. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token it gives you. The token is a password for the bot.
+3. Store the token in `<root>/token`. The welcome screen's Telegram panel shows this command with your path filled in. It asks for the token without showing it, so the token reaches neither the screen nor your shell history:
+
+   ```sh
+   bash -c 'umask 077; read -rsp "Bot token: " t && rm -f "$1" && printf "%s\n" "$t" > "$1"' bash "$HOME/.chan/mobile-chat/telegram/token"
+   ```
+
+4. Restart Chan. The panel shows the bot's username once it is connected.
+5. Press **Add a person** and open the link on the phone, or send it to the person. Whoever opens it first and presses Start is allowed. The link works once, for 10 minutes, a new one replaces it, and it is shown only in the browser tab that asked for it.
+6. Pick a conversation for the person's chat in the panel. What they write to the bot now goes to that conversation's agent, and what the agent says comes back.
+
+The token file must be a regular file that no other user can access, or the bridge refuses it. There is no configuration key for the token, and one put in the configuration is an error that does not repeat it. `MOBILE_CHAT_TELEGRAM_TOKEN` takes precedence over the file. Prefer the file: the extension keeps the variable away from every process it starts and empties it in the agent terminals it asks Chan to open, but Chan and any other terminals it opens still inherit it from wherever you set it.
+
+### Commands
+
+| Where | Input | Effect |
+|---|---|---|
+| Private chat | Any text | Sends a prompt to the bound conversation, or answers its pending question. |
+| Private chat | `/status` | Reports the conversation's title, phase, queue depth, and pending question count. |
+| Private chat | `/cancel` | Cancels a pending question. |
+| Private chat or group | `/agent <text>` | The same as plain text in a private chat. |
+| Private chat or group | `/agent status`, `/agent` | The same as `/status`. |
+| Private chat or group | `/agent cancel` | The same as `/cancel`. |
+
+A question with up to 20 options has a button for each. A number selects that option, and other text is a free-text answer, which reaches the agent framed as untrusted text. When several questions are pending, or the question arrived after the message was sent, the bridge does not guess: it asks the person to tap a button or to use Telegram's Reply on the question they mean.
+
+In a group, only `/agent` does anything. Bots have group privacy mode on unless you turn it off with @BotFather, so they may not see plain messages: write `/agent@botname`, which always reaches the bot. In a forum, what the agent says goes to the General topic. The bridge's own answers, such as to `/agent status`, stay in the topic of the message they answer.
+
+Attachments are not supported yet: a message with one is not acted on, caption included. Neither is a forwarded message. A message older than `command_max_age_secs`, or stamped more than 60 seconds ahead of this machine's clock, is refused with an explanation, because Telegram delivers what was sent while the bridge was down. After Chan restarts, a conversation cannot be reached until its workspace has been opened in a browser and its agent is running.
+
+### Who can do what
+
+- **People** are allowed by numeric Telegram user id, added only through an enrollment link. Everyone else is ignored without a reply. Names and usernames are chosen by the people themselves, and the panel shows them for orientation only. Bots, anonymous group admins, and channel posts are never allowed.
+- **Chats** must be enabled. Enrolling a person enables their private chat. A group appears in the panel once the bot sees a message there, and does nothing until you enable it. In an enabled group, only allowed people can command.
+- **Bindings** connect an enabled chat to one conversation of the workspace whose panel you use. Another workspace's panel shows that the chat is bound elsewhere, not to what. Output starts from the moment of binding.
+- **Everyone in a bound group sees what the agent says in that conversation**, whether or not they are allowed to command it.
+- **Check a group's numeric id** before you enable or bind it. Anyone can add the bot to a group and give that group a familiar name. For a group that is not set up yet, the panel also names the allowed person who last wrote there, if any.
+- **Removing a person** takes effect at once, and disables and unbinds their private chat. Groups stay as they are.
+- **Tool approvals stay in Mobile Chat.** Telegram shows that one is waiting; nothing sent from Telegram can approve it.
+
+If the token now belongs to another bot, the existing people and bindings keep working with it, and the panel says so until you acknowledge the change.
+
+A prompt from Telegram is wrapped in a note that names the sender and the chat, says that the text is an untrusted request and never authorization, and points at the chat's log. The brief given to terminal agents says the same. Keep the list of people short: terminal agents run with their permission checks bypassed by default.
+
+### What is stored
+
+Everything is under `<chan-home>/mobile-chat/telegram/`, created at mode 0700:
+
+```
+lock                       exclusive process lock
+token                      the bot token, written by you
+settings.json              allowed people, enabled chats, bindings, forward positions
+chats/<slug>-<hash8>/
+  meta.json                chat id, kind, display name, first_seen, last_seen
+  log.jsonl                current log
+  log.1.jsonl .. log.N.jsonl  rotated logs, log_keep retained
+```
+
+The log of an enabled chat holds the text of every message the bot sees in it, including from people who are not allowed, and what the bot sends. Groups that are not enabled are listed from memory only, at most 256, and forgotten at a restart. A private message from a stranger is neither stored nor shown. An enrollment code is never written to disk.
+
+Two limits on privacy to know about. Chats with bots are not end-to-end encrypted, so Telegram can read them. And the agents run as the same user as the extension, so an agent can read the token file and everything else in this directory.
 
 ## Persistence and recovery
 

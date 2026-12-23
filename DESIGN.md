@@ -30,6 +30,16 @@ Agreed design. This describes the intended experience; `README.md` describes the
 - Group names come from one query per linked session. Per-message or per-group metadata queries are the traffic pattern most likely to get an unofficial client banned, and a label is not worth that risk.
 - Native tool approvals require the explicit Mobile Chat approval controls. WhatsApp receives the request and directs the user to Mobile Chat; ordinary chat text cannot authorize a tool. Terminal trust dialogs remain in Peek. The extension does not pre-seed durable CLI trust configuration.
 
+### Telegram bridge
+
+- The bridge is a `telegram-bridge` library crate over the same `bridge-core` as WhatsApp, behind its own default-on cargo feature. Both use one host implementation, so a conversation looks and behaves the same from either.
+- People are allowed by numeric user id through a one-time link that the operator makes, because Telegram names and usernames can be chosen, copied, and passed on. The link is a bearer secret: it goes only to the control socket that asked, and is never pushed or resent. It does not end with that socket, because opening it on the same phone usually suspends the browser.
+- A binding's owner is the authenticated tenant of the control socket, and a request has no field for it. The bot, its people, and its chats are process-wide, but a panel in another workspace learns only that a chat is bound elsewhere.
+- The token has no configuration key, because the configuration file is easily shared or committed. It is removed from the environment of every child process in the one function that creates them, and a lint refuses any other way to start one. That limits accidents, not a hostile agent: an agent runs as the same user and can read the token file.
+- A bridge that cannot start becomes an error in its own panel. Neither bridge is worth losing the other, or the conversations, over.
+- The process handles a request to end only while the bridge is on, so that a message being handled can finish. It allows itself less time than Chan does before killing an extension.
+- The panel shows a group's numeric id and warns about copied names, because anyone can add a bot to a group. It shows status fields it does not know as text, so a new kind of problem cannot go unseen.
+
 ## User flow
 
 ### Open a conversation

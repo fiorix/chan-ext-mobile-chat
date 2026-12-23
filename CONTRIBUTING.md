@@ -15,7 +15,7 @@ Keep changes narrow, use conventional commit messages, stage explicit pathspecs,
 ./scripts/gate.sh
 ```
 
-That runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, plus the adapter protocol, keyboard relay, and WhatsApp panel tests on Unix. Use Node 22 or later for the structured adapters. Run the checks after the last implementation edit.
+That runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`, plus the adapter protocol, keyboard relay, and WhatsApp and Telegram panel tests on Unix. Use Node 22 or later for the structured adapters. Run the checks after the last implementation edit.
 
 A change to Chan's keyboard relay in `assets/app.js` also runs its focused test, which executes the relay block as shipped against keydowns from published keyboard layouts:
 
@@ -43,6 +43,28 @@ cargo test -p bridge-core -p whatsapp-bridge
 To check the Activity view by eye, serve `assets/` through a browser automation tool with a fake `/control` WebSocket that answers `whatsapp_watch` and `whatsapp_watch_backfill`, and include hostile text in the fixtures. Check it at phone width in light and dark.
 
 For a manual pairing test, install the extension into a throwaway Chan home as in the integration checks below, add `[whatsapp] enabled = true` to its `mobile-chat.toml` (the keys are documented in `README.md`), restart Chan, and drive `whatsapp_pair` over the control socket. The status payload carries the QR as inline SVG and a `wa.me` deep link. Pair a secondary number; the terms-of-service risk of an unofficial client is documented in `README.md`.
+
+## Telegram bridge
+
+`telegram-bridge` holds what is Telegram's own, over `bridge-core`. Its tests, and the extension's in `src/telegram_tests.rs`, run the real bot against a fake Bot API on loopback. No test may contact Telegram, and none needs a real token.
+
+```sh
+cargo test -p bridge-core -p telegram-bridge
+cargo test -p mobile-chat-extension
+node --test scripts/tests/telegram-panel.test.mjs
+```
+
+The `telegram` and `whatsapp` features are independent. After changing code behind either, check the combinations the gate does not build:
+
+```sh
+cargo clippy -p mobile-chat-extension --all-targets --no-default-features -- -D warnings
+cargo clippy -p mobile-chat-extension --all-targets --no-default-features --features telegram -- -D warnings
+cargo clippy -p mobile-chat-extension --all-targets --no-default-features --features whatsapp -- -D warnings
+```
+
+Start processes with `child::command`, which keeps the bot token out of them. Clippy refuses `Command::new` elsewhere in the extension.
+
+To check the panel by eye, serve `assets/` with a fake `/control` WebSocket as for the Activity view. Push a `telegram_status` frame, answer `telegram_users`, `telegram_chats`, and `telegram_enroll`, and include hostile names.
 
 ## Integration checks
 
