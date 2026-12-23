@@ -7,18 +7,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// One parsed `/agent` invocation. Argument-bearing input parses as
-/// [`Command::Answer`]; whether it is an answer or a prompt depends on
-/// whether a question is pending, which only the caller knows; see
-/// [`resolve`].
+/// One parsed `/agent` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// `/agent` or `/agent status`: report the bound conversation's state.
     Status,
-    /// `/agent <prompt>`: send `text` to the bound conversation.
-    Prompt { text: String },
-    /// `/agent <answer>` where a bare integer selects an option by position.
-    Answer { text: String },
+    /// `/agent <text>`: an answer or a prompt; [`crate::answer`] decides which.
+    Text { text: String },
     /// `/agent cancel`: cancel a pending question; [`crate::answer`] decides
     /// which.
     Cancel,
@@ -48,9 +43,7 @@ const PREFIX: &str = "/agent";
 
 /// Parse a message body. The prefix match is case-insensitive on `/agent`,
 /// requires it at the start (leading whitespace is tolerated), and a mere
-/// mention mid-sentence does not match. Argument-bearing input is returned as
-/// [`Command::Answer`]; [`resolve`] reclassifies it as a prompt when no
-/// question is pending. Returns `None` for non-commands.
+/// mention mid-sentence does not match. Returns `None` for non-commands.
 pub fn parse(body: &str) -> Option<Command> {
     let body = body.trim_start();
     let head = body.get(..PREFIX.len())?;
@@ -65,20 +58,9 @@ pub fn parse(body: &str) -> Option<Command> {
     match arg.to_ascii_lowercase().as_str() {
         "" | "status" => Some(Command::Status),
         "cancel" => Some(Command::Cancel),
-        _ => Some(Command::Answer {
+        _ => Some(Command::Text {
             text: arg.to_string(),
         }),
-    }
-}
-
-/// Answer routing, decided by whether a question is pending: with one
-/// pending, argument text answers it (a bare integer selects the option by
-/// position, anything else is free text; see [`answer_option`]); with none,
-/// the same text is a prompt for the bound conversation.
-pub fn resolve(command: Command, question_pending: bool) -> Command {
-    match (command, question_pending) {
-        (Command::Answer { text }, false) => Command::Prompt { text },
-        (command, _) => command,
     }
 }
 
@@ -151,25 +133,11 @@ mod tests {
     }
 
     #[test]
-    fn arguments_parse_as_answers_pending_resolves_them() {
-        let answer = parse("/agent 1").unwrap();
-        assert_eq!(answer, Command::Answer { text: "1".into() });
-        assert_eq!(
-            resolve(answer.clone(), true),
-            Command::Answer { text: "1".into() },
-            "with a question pending, 1 is an answer"
-        );
-        assert_eq!(
-            resolve(answer, false),
-            Command::Prompt { text: "1".into() },
-            "without a pending question, 1 is a prompt"
-        );
-        assert_eq!(
-            resolve(parse("/agent fix the build").unwrap(), true),
-            Command::Answer {
-                text: "fix the build".into()
-            }
-        );
+    fn arguments_parse_as_text() {
+        for text in ["1", "fix the build"] {
+            let parsed = parse(&format!("/agent {text}"));
+            assert_eq!(parsed, Some(Command::Text { text: text.into() }));
+        }
     }
 
     #[test]

@@ -614,13 +614,10 @@ impl<S: WaSink> Router<S> {
                     .await;
             }
             (Command::Status, _) => {}
-            (Command::Answer { text } | Command::Prompt { text }, Chosen::NoQuestion) => {
+            (Command::Text { text }, Chosen::NoQuestion) => {
                 self.prompt(&target, &text).await;
             }
-            (
-                Command::Answer { text } | Command::Prompt { text },
-                Chosen::Question(entry, question),
-            ) => {
+            (Command::Text { text }, Chosen::Question(entry, question)) => {
                 let picked = answer::picked(&text, question);
                 let done = answer::answered(entry, picked.unwrap_or(&text));
                 let body = match picked {

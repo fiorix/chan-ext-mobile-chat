@@ -309,7 +309,7 @@ impl Router {
             return match private {
                 // Not through the `/agent` grammar, where a bare "cancel"
                 // would be a command.
-                true => Request::Run(Command::Answer {
+                true => Request::Run(Command::Text {
                     text: text.trim().to_string(),
                 }),
                 false => Request::Nothing,
@@ -388,13 +388,10 @@ impl Router {
                 request("(cancelled from Telegram)".to_string(), Some(entry), true),
                 Some(answer::cancelled(entry)),
             ),
-            (Command::Answer { text } | Command::Prompt { text }, Target::NoQuestion) => {
+            (Command::Text { text }, Target::NoQuestion) => {
                 (request(self.envelope(inbound, &text), None, false), None)
             }
-            (
-                Command::Answer { text } | Command::Prompt { text },
-                Target::Question(entry, question),
-            ) => {
+            (Command::Text { text }, Target::Question(entry, question)) => {
                 let picked = answer::picked(&text, question);
                 let done = answer::answered(entry, picked.unwrap_or(&text));
                 let body = picked.map_or_else(|| self.envelope(inbound, &text), str::to_string);
