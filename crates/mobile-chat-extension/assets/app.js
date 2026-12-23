@@ -1192,6 +1192,7 @@ const ACTIVITY_LABELS = {
   cancelled: ["cancelled", "good"],
   nothing_to_cancel: ["nothing to cancel", ""],
   not_answered: ["not answered: unclear or settled question", "bad"],
+  settings_unreadable: ["refused: settings unreadable", "bad"],
   status_replied: ["status replied", "good"],
   queue_dropped: ["dropped: queue full", "bad"],
   failed: ["failed", "bad"],

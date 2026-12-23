@@ -54,8 +54,8 @@ const FORWARDER_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// session. Longer than the client's own shutdown bounds combined.
 const DRIVER_STOP_GRACE: Duration = Duration::from_secs(7);
 
-/// How often the status picks up a changed count of dropped messages.
-const DROP_COUNT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the status picks up dropped messages and settings file errors.
+const LIVE_FIELDS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often a parked send re-checks whether the client came back up.
 const SINK_READY_POLL: Duration = Duration::from_secs(1);
@@ -69,7 +69,7 @@ const WATCH_BACKFILL_BYTES: usize = 2 * 1024 * 1024;
 
 /// The `whatsapp_status` payload, keyed exactly as the design's response
 /// table: `{state, jid, push_name, qr_svg, qr_raw, qr_deep_link,
-/// qr_expires_at, error, inbound_dropped}`. `state` is one of `disabled`, `locked`,
+/// qr_expires_at, error, inbound_dropped, settings_error}`. `state` is one of `disabled`, `locked`,
 /// `unpaired`, `unlinked`, `pairing`, `connected`, `reconnecting`, `error`.
 /// `unlinked` means no session and nothing running until `whatsapp_pair`.
 fn status_payload(state: &State, snapshot: Option<&Snapshot>) -> Value {
@@ -107,6 +107,7 @@ fn status_payload(state: &State, snapshot: Option<&Snapshot>) -> Value {
         "qr_expires_at": snapshot.and_then(|snapshot| snapshot.qr_expires_at),
         "error": error,
         "inbound_dropped": 0,
+        "settings_error": null,
     })
 }
 
@@ -114,6 +115,32 @@ fn status_payload(state: &State, snapshot: Option<&Snapshot>) -> Value {
 fn with_drops(mut payload: Value, gate: &InboundGate) -> Value {
     payload["inbound_dropped"] = json!(gate.dropped());
     payload
+}
+
+/// Bring the fields of the current status that do not come from pairing up to
+/// date, telling sockets only when one of them changed.
+async fn refresh_live_fields(
+    status: &watch::Sender<Value>,
+    gate: &InboundGate,
+    settings: &Mutex<SettingsStore>,
+) {
+    let live = [
+        ("inbound_dropped", json!(gate.dropped())),
+        ("settings_error", json!(settings.lock().await.fault())),
+    ];
+    status.send_if_modified(|payload| {
+        if !payload.is_object() {
+            return false;
+        }
+        let mut changed = false;
+        for (key, value) in live {
+            if payload[key] != value {
+                payload[key] = value;
+                changed = true;
+            }
+        }
+        changed
+    });
 }
 
 /// The live sink handed to the bridge's router and forwarders. The connection
@@ -436,17 +463,16 @@ pub(crate) async fn start(state: Arc<AppState>) -> Result<Option<Arc<Whatsapp>>>
             whatsapp.ensure_pairing(inner).await?;
             let status = whatsapp.status.clone();
             let gate = inner.gate.clone();
+            let settings = inner.settings.clone();
             tokio::spawn(async move {
+                let mut replaced = status.subscribe();
                 loop {
-                    tokio::time::sleep(DROP_COUNT_INTERVAL).await;
-                    let dropped = json!(gate.dropped());
-                    let stale = {
-                        let current = status.borrow();
-                        current.is_object() && current["inbound_dropped"] != dropped
-                    };
-                    if stale {
-                        status.send_modify(|payload| payload["inbound_dropped"] = dropped);
+                    // A status built from pairing alone has these fields blank.
+                    tokio::select! {
+                        () = tokio::time::sleep(LIVE_FIELDS_INTERVAL) => {}
+                        _ = replaced.changed() => {}
                     }
+                    refresh_live_fields(&status, &gate, &settings).await;
                 }
             });
         }
@@ -938,6 +964,7 @@ mod tests {
                 "qr_expires_at",
                 "qr_raw",
                 "qr_svg",
+                "settings_error",
                 "state",
             ]
         );
@@ -1045,6 +1072,31 @@ mod tests {
             }),
         });
         (whatsapp, root)
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_settings_file_shows_in_the_status_until_it_is_fixed() {
+        let (whatsapp, _root) = whatsapp_only().await;
+        let inner = whatsapp.inner().unwrap();
+        let path = inner.root.join("settings.json");
+        whatsapp
+            .status
+            .send_replace(status_payload(&State::Unpaired, None));
+        let mut status = whatsapp.status.subscribe();
+        refresh_live_fields(&whatsapp.status, &inner.gate, &inner.settings).await;
+        assert!(!status.has_changed().unwrap(), "nothing to tell");
+
+        std::fs::write(&path, "{ \"allow\": [\"1\",] }").unwrap();
+        // Old enough not to be an editor caught halfway through a save.
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(earlier).unwrap();
+        refresh_live_fields(&whatsapp.status, &inner.gate, &inner.settings).await;
+        assert!(status.borrow_and_update()["settings_error"].is_string());
+
+        std::fs::write(&path, "{}").unwrap();
+        refresh_live_fields(&whatsapp.status, &inner.gate, &inner.settings).await;
+        assert!(status.borrow_and_update()["settings_error"].is_null());
     }
 
     async fn jid_chat(whatsapp: &Whatsapp, jid: &str) -> whatsapp_bridge::settings::ChatSettings {

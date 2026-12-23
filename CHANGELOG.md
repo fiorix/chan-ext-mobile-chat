@@ -24,7 +24,7 @@ Add an opt-in Telegram bot as a second way to drive a running agent from a phone
 - Send questions that are already pending when a chat is bound.
 - Report a `settings.json` that cannot be read, and never overwrite it. Commands are refused and nothing is saved or forwarded until it is fixed, and access that is withdrawn meanwhile stays withdrawn.
 - Report a change made in the WhatsApp panel that was cut off by a lost connection, instead of sending it again after reconnecting, where it could undo a newer one.
-- Add the `not_answered` outcome to the Activity view and `whatsapp watch`.
+- Add the `not_answered` and `settings_unreadable` outcomes to the Activity view and `whatsapp watch`.
 - Keep the extension running when the WhatsApp bridge cannot start.
 
 ## 2026-11-28

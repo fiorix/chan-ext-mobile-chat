@@ -204,6 +204,7 @@ Each message shows its outcomes, correlated by the sequence number of its event.
 | `dispatched`, `answered`, `cancelled`, `status_replied` | The command took effect. |
 | `nothing_to_cancel` | `/agent cancel` when this chat was sent no question that is still pending. |
 | `not_answered` | An answer or `/agent cancel` that was not sent on, because it was not a reply to the last message of the question that is waiting, or that question is no longer pending. |
+| `settings_unreadable` | A command refused because `settings.json` cannot be read. |
 | `queue_dropped` | The routing queue was full; the message was neither logged nor run. |
 | `failed` | A store or host error; the event carries the reason. |
 | `forwarded`, `retrying`, `waiting`, `skipped`, `auto_reply` | Outbound: delivered, failing and being retried, parked until the client reconnects, given up on, or an automatic reply. |
