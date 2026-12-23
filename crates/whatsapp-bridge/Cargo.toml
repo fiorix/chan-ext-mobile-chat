@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bridge-core = { path = "../bridge-core" }
 # `simd` is left off: it gates `#![feature(portable_simd)]` and the workspace
 # pins a stable toolchain. Everything else in the default set is kept.
 whatsapp-rust = { version = "=0.7.0", default-features = false, features = [
@@ -27,10 +28,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 anyhow = "1"
 pulldown-cmark = { version = "0.12", default-features = false }
-sha2 = "0.10"
-fs2 = "0.4"
 
 [dev-dependencies]
+fs2 = "0.4"
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 

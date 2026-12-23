@@ -19,13 +19,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::settings::SettingsStore;
+use crate::root::create_private_dir;
+use crate::settings::{SettingsDoc, SettingsStore};
+use crate::transport::Transport;
 
 /// How many message ids per chat are remembered so at-least-once delivery
 /// does not duplicate log lines.
@@ -103,7 +106,7 @@ pub struct ChatDir {
 }
 
 /// The on-disk chat store: chat directories, JSONL logs and rotation.
-pub struct ChatStore {
+pub struct ChatStore<T> {
     root: PathBuf,
     log_max_bytes: u64,
     log_keep: u32,
@@ -111,21 +114,13 @@ pub struct ChatStore {
     dirs: HashMap<String, PathBuf>,
     /// jid to the last `SEEN_WINDOW` message ids, in arrival order.
     seen: HashMap<String, VecDeque<String>>,
+    transport: PhantomData<fn() -> T>,
 }
 
-impl ChatStore {
-    /// Create the store root at mode 0700, refusing a symlinked root,
-    /// following `Store::new` in the extension's conversation store.
+impl<T: Transport> ChatStore<T> {
+    /// Create the store root at mode 0700, refusing a symlinked root.
     pub fn new(root: &Path, log_max_bytes: u64, log_keep: u32) -> Result<Self> {
-        fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
-        if fs::symlink_metadata(root)?.file_type().is_symlink() {
-            bail!("WhatsApp chat store directory cannot be a symlink.");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-        }
+        create_private_dir(root, &format!("{} chat store directory", T::NAME))?;
         fs::create_dir_all(root.join("chats"))?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -133,6 +128,7 @@ impl ChatStore {
             log_keep,
             dirs: HashMap::new(),
             seen: HashMap::new(),
+            transport: PhantomData,
         })
     }
 
@@ -148,7 +144,7 @@ impl ChatStore {
     /// existing one's display name.
     pub fn ensure_chat(
         &mut self,
-        settings: &mut SettingsStore,
+        settings: &mut SettingsStore<T::Settings>,
         jid: &str,
         kind: &str,
         display_name: &str,
@@ -158,7 +154,7 @@ impl ChatStore {
         let display_name = if update_name { display_name } else { jid };
         let name = settings
             .get()
-            .chats
+            .chats()
             .get(jid)
             .and_then(|chat| chat.dir.clone())
             .unwrap_or_else(|| format!("{}-{}", slugify(display_name), hash8(jid)));
@@ -203,7 +199,7 @@ impl ChatStore {
         atomic_json(&meta_path, &meta)?;
         if settings
             .get()
-            .chats
+            .chats()
             .get(jid)
             .and_then(|chat| chat.dir.as_deref())
             != Some(name.as_str())
@@ -225,13 +221,17 @@ impl ChatStore {
     /// Unlike [`ChatStore::ensure_chat`] this never creates a directory or
     /// rewrites metadata, so callers that only append (the outbound
     /// forwarder) do not invent display names.
-    pub fn reopen(&mut self, settings: &mut SettingsStore, jid: &str) -> Result<Option<ChatDir>> {
+    pub fn reopen(
+        &mut self,
+        settings: &mut SettingsStore<T::Settings>,
+        jid: &str,
+    ) -> Result<Option<ChatDir>> {
         if self.dirs.contains_key(jid) {
             return Ok(None);
         }
         let Some(name) = settings
             .get()
-            .chats
+            .chats()
             .get(jid)
             .and_then(|chat| chat.dir.clone())
         else {
@@ -468,7 +468,7 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::SettingsStore;
+    use crate::testing::{ChatStore, SettingsStore};
 
     fn store(root: &Path, max: u64, keep: u32) -> ChatStore {
         ChatStore::new(root, max, keep).unwrap()

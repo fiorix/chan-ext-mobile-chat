@@ -2,24 +2,26 @@
 //!
 //! Constructed once in `main`, next to `AppState`, not per tenant. It holds
 //! the WhatsApp client, the on-disk chat store, the settings and the routing
-//! tables. Everything except the socket is testable through the `WaSink` seam
-//! in [`client`], so routing, allowlist, rotation and chunking logic run under
-//! unit test without a network or a WhatsApp account.
+//! tables. Everything except the socket is testable through the `Sink` and
+//! `WaSink` seams in [`client`], so routing, allowlist and chunking logic run
+//! under unit test without a network or a WhatsApp account.
+//!
+//! Delivery, bindings, chat logs and the `/agent` grammar are the
+//! transport-neutral [`bridge_core`]; this crate holds what is WhatsApp's own.
 //!
 //! | Module | Responsibility |
 //! |---|---|
-//! | [`client`] | whatsapp-rust wiring, `WaSink` implementation, event to internal type conversion |
+//! | [`client`] | whatsapp-rust wiring, sink implementation, event to internal type conversion |
 //! | [`pairing`] | Pairing state machine, QR SVG rendering, reconnect after ref exhaustion |
-//! | [`store`] | Chat directories, jid index, `meta.json`, JSONL append, rotation |
+//! | [`transport`] | WhatsApp as a core transport: names, question and entry rendering |
 //! | [`discovery`] | Bounded in-memory registry of chats the account has seen |
 //! | [`inbound`] | Non-blocking, bounded hand-off from the client to the router |
 //! | [`activity`] | Bounded in-memory event record behind the Activity view and `whatsapp watch` |
 //! | `watch` | Read-only Unix socket serving that record, and its client (Unix only) |
 //! | [`media`] | Type and size gating, destination paths, streaming download |
-//! | [`settings`] | `settings.json` schema, atomic load/save, live reload |
-//! | [`command`] | `/agent` grammar, allowlist decisions, auto-reply debounce |
+//! | [`settings`] | `settings.json` schema, allowlist and identity pin changes |
+//! | [`command`] | Allowlist decisions on sender jids |
 //! | [`route_in`] | Binding resolution, envelope construction, `Chat::send` |
-//! | [`route_out`] | Per-conversation forwarder, entry diffing, question rendering |
 //! | [`whatsapp_text`] | Markdown to WhatsApp formatting, chunking |
 
 pub mod activity;
@@ -30,137 +32,26 @@ pub mod inbound;
 pub mod media;
 pub mod pairing;
 pub mod route_in;
-pub mod route_out;
 pub mod settings;
-pub mod store;
+pub mod transport;
 #[cfg(unix)]
 pub mod watch;
 pub mod whatsapp_text;
 
-use std::fs;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 
-use anyhow::{Context, Result, bail};
-use fs2::FileExt;
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::bail;
 use serde::Serialize;
-use tokio::sync::broadcast;
 
-/// A user-to-agent message assembled by the routing layer and handed to the
-/// host for delivery into a conversation. `id` and `fingerprint` follow the
-/// control socket's idempotency scheme: the bridge generates a fresh id per
-/// send and the fingerprint is the sha256 hex of `body`, and the host impl
-/// rejects a duplicate (id, fingerprint) pair it has already accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendRequest {
-    /// Fresh message id, unique per send attempt.
-    pub id: String,
-    /// sha256 hex of `body`; the content fingerprint of the idempotency pair.
-    pub fingerprint: String,
-    /// The envelope text for a prompt, or the answer text for an answer.
-    pub body: String,
-    /// Entry id of the question being answered or cancelled.
-    pub question: Option<String>,
-    /// True for `/agent cancel`.
-    pub cancel: bool,
-}
+use bridge_core::root::RootLock;
+use bridge_core::transport::Transport;
 
-/// The state of a bound conversation as the host sees it. `Missing` and
-/// `NotLoaded`/`Stopped` are distinct so routing can tell "the binding names
-/// nothing" apart from "the tenant is not loaded" and "the agent stopped";
-/// the latter two share the same honest auto-reply by design.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolved {
-    /// The conversation does not exist in the tenant's store.
-    Missing,
-    /// The owning tenant has never been loaded (no browser has connected).
-    NotLoaded,
-    /// The tenant is loaded but no agent is running for this conversation.
-    Stopped,
-    Found(ConversationView),
-}
-
-/// A read-only snapshot of a conversation, enough for status replies, the
-/// question-pending decision, and outbound entry diffing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConversationView {
-    /// The conversation title, as shown in the UI.
-    pub title: String,
-    /// The run phase (`"Booting"`, `"Running"`, `"Waiting"`, ...), human-readable.
-    pub phase: String,
-    /// User entries queued but not yet delivered to or read by the agent.
-    pub queue_depth: usize,
-    /// How many questions are pending an answer.
-    pub pending_questions: usize,
-    /// True when `entries` stops short of a text the provider is still
-    /// streaming, so an id missing from it may simply not be visible yet.
-    pub streaming: bool,
-    pub entries: Vec<EntryView>,
-}
-
-/// One entry of a conversation snapshot. Only assistant entries are
-/// considered for forwarding; `role` says which.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntryView {
-    pub id: String,
-    /// One of `message`, `reply`, `progress`, `question`.
-    pub kind: String,
-    pub body: String,
-    /// One of `user`, `assistant`, ...
-    pub role: String,
-    /// Agent display name, used to attribute forwarded questions.
-    pub agent_name: String,
-    /// Present on `question` entries.
-    pub question: Option<QuestionView>,
-}
-
-/// The question payload of a `question` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuestionView {
-    pub options: Vec<String>,
-    pub status: QuestionStatus,
-}
-
-/// Lifecycle of a question entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuestionStatus {
-    Pending,
-    Answered,
-    Cancelled,
-}
-
-/// The narrow seam the routing layer needs over the Mobile Chat host: resolve
-/// a binding, send into a conversation, and subscribe to a tenant's change
-/// notifications. The binary implements this trait; the bridge never sees the
-/// host's `AppState`/`Tenant`/`Chat` types, which would be a circular
-/// dependency. Object-safe: futures are boxed, following the
-/// `async_trait`-style pattern, so `Arc<dyn Host>` serves as the seam.
-pub trait Host: Send + Sync {
-    /// Resolve a binding to its current state; cheap enough to call per
-    /// inbound command and per forwarder pass.
-    fn resolve<'a>(
-        &'a self,
-        owner: &'a str,
-        conversation: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Resolved> + Send + 'a>>;
-    /// Deliver one user message. A rejected send (duplicate idempotency pair,
-    /// stopped agent, failed validation) is an `Err` whose text is already
-    /// written for a human; routing replies it unchanged.
-    fn send<'a>(
-        &'a self,
-        owner: &'a str,
-        conversation: &'a str,
-        send: SendRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
-    /// Subscribe to a tenant's change notifications; `None` when the tenant is
-    /// not loaded. The channel carries no payload: consumers re-read through
-    /// [`Host::resolve`], so a lagged receiver loses nothing.
-    fn subscribe<'a>(
-        &'a self,
-        owner: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<broadcast::Receiver<()>>> + Send + 'a>>;
-}
+pub use bridge_core::host::{
+    ConversationView, EntryView, Host, QuestionStatus, QuestionView, Resolved, SendRequest,
+};
+pub use transport::WhatsApp;
 
 /// Startup values of the `[whatsapp]` config section that the bridge needs at
 /// construction time. `root` is resolved by the caller (config override or
@@ -207,7 +98,11 @@ pub struct Bridge {
     )]
     root: Option<PathBuf>,
     // Held for the lifetime of the Bridge; dropping it releases the lock.
-    lock: Option<fs::File>,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the watch socket reads it")
+    )]
+    lock: Option<RootLock>,
 }
 
 impl Bridge {
@@ -227,30 +122,15 @@ impl Bridge {
                 lock: None,
             });
         }
-        create_root(root)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("lock"))
-            .with_context(|| format!("opening {}", root.join("lock").display()))?;
-        if let Err(error) = lock.try_lock_exclusive() {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(Self {
-                    state: State::Locked,
-                    config,
-                    root: Some(root.to_path_buf()),
-                    lock: Some(lock),
-                });
-            }
-            return Err(error).context("locking the WhatsApp bridge lock file");
-        }
+        let lock = RootLock::acquire(root, WhatsApp::NAME)?;
         Ok(Self {
-            state: State::Unpaired,
+            state: match lock {
+                Some(_) => State::Unpaired,
+                None => State::Locked,
+            },
             config,
             root: Some(root.to_path_buf()),
-            lock: Some(lock),
+            lock,
         })
     }
 
@@ -273,32 +153,10 @@ impl Bridge {
     }
 }
 
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        if let Some(lock) = &self.lock {
-            let _ = lock.unlock();
-        }
-    }
-}
-
-/// Create `root` at mode 0700, refusing a symlinked root, following
-/// `Store::new` in the extension's conversation store.
-fn create_root(root: &Path) -> Result<()> {
-    fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
-    if fs::symlink_metadata(root)?.file_type().is_symlink() {
-        bail!("WhatsApp bridge directory cannot be a symlink.");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn config() -> BridgeConfig {
         BridgeConfig {

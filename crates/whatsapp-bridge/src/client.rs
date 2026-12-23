@@ -1,10 +1,10 @@
-//! whatsapp-rust wiring: Bot construction, the [`WaSink`] implementation over
-//! `whatsapp_rust::Client`, and conversion of whatsapp-rust events into the
-//! bridge's internal inbound types.
+//! whatsapp-rust wiring: Bot construction, the [`Sink`] and [`WaSink`]
+//! implementations over `whatsapp_rust::Client`, and conversion of
+//! whatsapp-rust events into the bridge's internal inbound types.
 //!
-//! [`WaSink`] is the seam that keeps routing, allowlist, rotation and chunking
-//! logic under unit test: the real implementation wraps the WhatsApp client,
-//! tests use a stub that records what would have been sent.
+//! Those two traits are the seam that keeps routing, allowlist, rotation and
+//! chunking logic under unit test: the real implementation wraps the WhatsApp
+//! client, tests use a stub that records what would have been sent.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -24,13 +24,10 @@ use whatsapp_rust::types::events::{
 };
 use whatsapp_rust::{ErrorChainExt, SendError};
 
+pub use bridge_core::sink::{ChatId, SendFailure, SendFailureKind, Sink};
+
 use crate::inbound::InboundGate;
 use crate::pairing::LinkedAccount;
-
-/// A WhatsApp chat identifier, bare (`...@s.whatsapp.net`) or group
-/// (`...@g.us`). Newtype so jid strings do not leak into the routing layers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ChatId(pub String);
 
 /// The kind of content an inbound message carries. Serialized as snake_case
 /// because it lands in the log record.
@@ -646,49 +643,6 @@ pub async fn connect(
     Ok(Connection { handle, client })
 }
 
-/// What a failed send says about the message, so routing can decide without
-/// seeing whatsapp-rust's error types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendFailureKind {
-    /// The transport or session is down; nothing is known about the message.
-    Unavailable,
-    /// The request itself was refused, and repeating it will not change that.
-    Rejected,
-    /// Anything else, timeouts included: not evidence against the message.
-    Unknown,
-}
-
-/// The error a [`WaSink`] returns to classify a failed send.
-#[derive(Debug)]
-pub struct SendFailure {
-    pub kind: SendFailureKind,
-    detail: String,
-}
-
-impl SendFailure {
-    pub fn new(kind: SendFailureKind, detail: impl Into<String>) -> Self {
-        SendFailure {
-            kind,
-            detail: detail.into(),
-        }
-    }
-
-    /// The kind of a send error; an unclassified one is [`SendFailureKind::Unknown`].
-    pub fn kind_of(error: &anyhow::Error) -> SendFailureKind {
-        error
-            .downcast_ref::<SendFailure>()
-            .map_or(SendFailureKind::Unknown, |failure| failure.kind)
-    }
-}
-
-impl std::fmt::Display for SendFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.detail)
-    }
-}
-
-impl std::error::Error for SendFailure {}
-
 /// Classify a library send error. Only a refusal that names this request
 /// counts as [`SendFailureKind::Rejected`].
 fn classify_send_error(error: &SendError) -> SendFailureKind {
@@ -922,7 +876,7 @@ pub async fn download_via(
     Ok(bytes)
 }
 
-/// The live [`WaSink`] over `whatsapp_rust::Client`.
+/// The live sink over `whatsapp_rust::Client`.
 pub struct WaClient {
     client: Arc<Client>,
 }
@@ -933,11 +887,13 @@ impl WaClient {
     }
 }
 
-impl WaSink for WaClient {
+impl Sink for WaClient {
     async fn send_text(&self, chat: &ChatId, text: &str) -> Result<String> {
         send_text_via(&self.client, chat, text).await
     }
+}
 
+impl WaSink for WaClient {
     async fn lid_mapping(&self, jid: &str) -> Result<Option<LidMapping>> {
         lid_mapping_via(&self.client, jid).await
     }
@@ -956,15 +912,9 @@ pub struct LidMapping {
     pub phone: String,
 }
 
-/// Sending and downloading through a small async trait, so tests substitute a
-/// recording stub for the live WhatsApp client.
-pub trait WaSink: Send + Sync {
-    /// Wait until a send could go out; returns whether it had to wait. A sink
-    /// whose client comes and goes parks here, so callers can re-check their
-    /// intent after the wait.
-    fn ready(&self) -> impl std::future::Future<Output = Result<bool>> + Send {
-        async { Ok(false) }
-    }
+/// What the WhatsApp side needs of its client beyond sending: attachments and
+/// the library's identity mapping.
+pub trait WaSink: Sink {
     /// The library's LID/phone mapping for a `lid` or phone jid. `Ok(None)`
     /// means it has no entry; an error means it could not answer, which must
     /// never be read as the absence of a contradiction.
@@ -974,13 +924,6 @@ pub trait WaSink: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Option<LidMapping>>> + Send {
         async { Ok(None) }
     }
-    /// Send `text` to `chat`; returns the WhatsApp message id. A failure may
-    /// carry a [`SendFailure`] saying what it means for the message.
-    fn send_text(
-        &self,
-        chat: &ChatId,
-        text: &str,
-    ) -> impl std::future::Future<Output = Result<String>> + Send;
     /// Stream `media` into `to`; returns bytes written.
     fn download(
         &self,
@@ -1282,11 +1225,13 @@ mod tests {
     /// Lookups through a real client; everything else is unused.
     struct ClientLookups(Arc<Client>);
 
-    impl WaSink for ClientLookups {
+    impl Sink for ClientLookups {
         async fn send_text(&self, _chat: &ChatId, _text: &str) -> Result<String> {
             bail!("not used")
         }
+    }
 
+    impl WaSink for ClientLookups {
         async fn lid_mapping(&self, jid: &str) -> Result<Option<LidMapping>> {
             lid_mapping_via(&self.0, jid).await
         }
@@ -1443,16 +1388,6 @@ mod tests {
             classify(SendError::Internal(anyhow::anyhow!("encrypt failed"))),
             SendFailureKind::Unknown
         );
-    }
-
-    #[test]
-    fn an_unclassified_send_error_is_unknown() {
-        assert_eq!(
-            SendFailure::kind_of(&anyhow::anyhow!("boom")),
-            SendFailureKind::Unknown
-        );
-        let rejected: anyhow::Error = SendFailure::new(SendFailureKind::Rejected, "no").into();
-        assert_eq!(SendFailure::kind_of(&rejected), SendFailureKind::Rejected);
     }
 
     #[test]

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use bridge_core::route_out::{DeliveryEvent, DeliveryObserver, DeliveryOutcome};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -949,6 +950,32 @@ fn chat_kind(jid: &str, is_group: bool) -> &'static str {
         "newsletter" => "newsletter",
         "s.whatsapp.net" | "lid" if !is_group => "dm",
         _ => "other",
+    }
+}
+
+impl DeliveryObserver for Activity {
+    fn delivery(&self, chat: &str, event: DeliveryEvent) {
+        self.outbound(
+            chat,
+            OutboundEvent {
+                outcome: match event.outcome {
+                    DeliveryOutcome::Forwarded => Outcome::Forwarded,
+                    DeliveryOutcome::Retrying => Outcome::Retrying,
+                    DeliveryOutcome::Waiting => Outcome::Waiting,
+                    DeliveryOutcome::Skipped => Outcome::Skipped,
+                },
+                id: event.message_id,
+                entry: Some(event.entry),
+                in_reply_to: None,
+                in_reply_to_seq: None,
+                attempt: None,
+                detail: Some(event.detail),
+            },
+        );
+    }
+
+    fn clear_blocked(&self, chat: &str) {
+        Activity::clear_blocked(self, chat);
     }
 }
 

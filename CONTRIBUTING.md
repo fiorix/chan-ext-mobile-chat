@@ -25,9 +25,11 @@ node --test scripts/tests/keyboard-relay.test.mjs
 
 ## WhatsApp bridge
 
+Delivery, bindings, chat logs, and the `/agent` grammar are the transport-neutral `bridge-core` crate, which must not depend on `whatsapp-rust`; `whatsapp-bridge` holds what is WhatsApp's own.
+
 The bridge is exercisable without a WhatsApp account. Everything except the live socket runs against seams:
 
-- `WaSink`, the send/download trait, has a recording stub in the routing and forwarder tests that captures what would have been sent and downloaded instead of touching the network.
+- `Sink`, the send trait, and `WaSink`, which adds downloads and identity lookups, have recording stubs in the routing and forwarder tests that capture what would have been sent and downloaded instead of touching the network.
 - The `Host` trait has an in-memory fake: a mutable conversation view plus its notification broadcast, driving binding resolution, envelope delivery, question round trips, and lagged-broadcast recovery by full diff.
 - `whatsapp-rust` events are synthetic, built with the crate's `bon` builders and converted at the edge, so pairing and conversion logic tests never connect.
 - The activity record takes injected events, so `crates/whatsapp-bridge/tests/watch.rs` runs the real socket server and the real client over a Unix socket, including a client that stops reading and a stale socket file.
@@ -35,7 +37,7 @@ The bridge is exercisable without a WhatsApp account. Everything except the live
 Run the bridge suite with:
 
 ```sh
-cargo test -p whatsapp-bridge
+cargo test -p bridge-core -p whatsapp-bridge
 ```
 
 To check the Activity view by eye, serve `assets/` through a browser automation tool with a fake `/control` WebSocket that answers `whatsapp_watch` and `whatsapp_watch_backfill`, and include hostile text in the fixtures. Check it at phone width in light and dark.

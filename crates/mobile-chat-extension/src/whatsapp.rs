@@ -28,16 +28,15 @@ use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use whatsapp_bridge::activity::Activity;
 use whatsapp_bridge::client::{
-    self, ConnEvent, LidMapping, MediaRef, SendFailure, SendFailureKind, WaSink,
+    self, ConnEvent, LidMapping, MediaRef, SendFailure, SendFailureKind, Sink, WaSink,
 };
 use whatsapp_bridge::command::{AutoReplyGate, REPLY_NO_AGENT};
 use whatsapp_bridge::discovery::ChatRegistry;
 use whatsapp_bridge::inbound::InboundGate;
 use whatsapp_bridge::pairing::{Effect, Pairing, Phase as PairPhase, Snapshot};
 use whatsapp_bridge::route_in::Router;
-use whatsapp_bridge::route_out::{ForwarderSet, primed_cursor};
-use whatsapp_bridge::settings::SettingsStore;
-use whatsapp_bridge::store::{ChatMeta, ChatStore};
+use whatsapp_bridge::settings::{SenderSettings, SettingsStore};
+use whatsapp_bridge::transport::{ChatMeta, ChatStore, ForwarderSet, primed_cursor};
 #[cfg(unix)]
 use whatsapp_bridge::watch::WatchServer;
 use whatsapp_bridge::{
@@ -290,7 +289,7 @@ impl SharedSink {
     }
 }
 
-impl WaSink for SharedSink {
+impl Sink for SharedSink {
     async fn ready(&self) -> Result<bool> {
         let mut watch = self.client.clone();
         let mut waited = false;
@@ -314,7 +313,9 @@ impl WaSink for SharedSink {
         let client = self.current()?;
         client::send_text_via(&client, chat, text).await
     }
+}
 
+impl WaSink for SharedSink {
     async fn lid_mapping(&self, jid: &str) -> Result<Option<LidMapping>> {
         let client = self.current()?;
         client::lid_mapping_via(&client, jid).await
@@ -553,7 +554,7 @@ pub(crate) async fn start(state: Arc<AppState>) -> Result<Option<Arc<Whatsapp>>>
                 host,
                 config.reply_progress,
             )
-            .with_activity(activity.clone());
+            .with_observer(activity.clone());
             let forwarders_wake = forwarders.waker();
             tokio::spawn(async move {
                 forwarders.supervise(FORWARDER_SYNC_INTERVAL).await;
@@ -1626,15 +1627,11 @@ mod tests {
         sent: Mutex<Vec<String>>,
     }
 
-    impl WaSink for RecordingSink {
+    impl Sink for RecordingSink {
         async fn send_text(&self, _chat: &client::ChatId, text: &str) -> Result<String> {
             let mut sent = self.sent.lock().unwrap();
             sent.push(text.to_string());
             Ok(format!("sent-{}", sent.len()))
-        }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
         }
     }
 
@@ -1643,7 +1640,7 @@ mod tests {
         whatsapp: &Whatsapp,
         reply_progress: bool,
     ) -> (
-        whatsapp_bridge::route_out::Forwarder<RecordingSink>,
+        whatsapp_bridge::transport::Forwarder<RecordingSink>,
         Arc<RecordingSink>,
     ) {
         let inner = whatsapp.inner().unwrap();
@@ -1653,7 +1650,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let host: Arc<dyn Host> = state.clone();
         (
-            whatsapp_bridge::route_out::Forwarder::new(
+            whatsapp_bridge::transport::Forwarder::new(
                 inner.settings.clone(),
                 chats,
                 sink.clone(),

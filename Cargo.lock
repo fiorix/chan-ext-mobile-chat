@@ -248,6 +248,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-core"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "buffa"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2484,6 +2498,7 @@ name = "whatsapp-bridge"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "bridge-core",
  "chrono",
  "fast_qr",
  "fs2",

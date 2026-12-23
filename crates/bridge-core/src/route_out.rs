@@ -1,5 +1,5 @@
-//! Outbound routing: the per-conversation forwarder, entry diffing, and
-//! question rendering.
+//! Outbound routing: the per-conversation forwarder, entry diffing, retries,
+//! and delivery reporting.
 //!
 //! One forwarder task per bound conversation subscribes to the tenant's
 //! `updates` broadcast, re-reads the conversation, and forwards assistant
@@ -21,18 +21,6 @@
 //! itself counts against an entry: one refused repeatedly is skipped and noted
 //! in the chat log so it cannot block later replies, while outages, timeouts,
 //! and unknown errors retry for as long as they last.
-//!
-//! Question rendering (`whatsapp_text` for the body):
-//!
-//! ```text
-//! *Question from claude*
-//! Where should we run this?
-//!
-//! 1. Local
-//! 2. Remote
-//!
-//! Reply /agent 1, or /agent <your answer>, or /agent cancel
-//! ```
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,13 +31,12 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::activity::{Activity, OutboundEvent, Outcome};
-use crate::client::{ChatId, SendFailure, SendFailureKind, WaSink};
-use crate::route_in::{fingerprint, new_id};
-use crate::settings::{ForwardCursor, ForwardOpen, ForwardPending, SettingsStore};
+use crate::host::{EntryView, Host, QuestionStatus, Resolved};
+use crate::ids::{fingerprint, new_id};
+use crate::settings::{ForwardCursor, ForwardOpen, ForwardPending, SettingsDoc, SettingsStore};
+use crate::sink::{ChatId, Outgoing, QuestionPrompt, SendFailure, SendFailureKind, Sink};
 use crate::store::{ChatStore, LogRecord};
-use crate::whatsapp_text::{self, CHUNK_MAX_CHARS};
-use crate::{EntryView, Host, Resolved};
+use crate::transport::{Rendered, Transport};
 
 /// How long an unsubscribed forwarder waits before re-trying
 /// [`Host::subscribe`] and diffing again, and the first send retry delay.
@@ -63,17 +50,52 @@ const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Refusals in a row before an entry is skipped. With the backoff above this
 /// is about ten minutes of trying.
-const MAX_ENTRY_FAILURES: u32 = 8;
+pub const MAX_ENTRY_FAILURES: u32 = 8;
 
 /// How many partly delivered entries keep their chunk position.
 const MAX_PENDING_ENTRIES: usize = 8;
 
 /// How long a send may wait for the client before the chat shows as blocked.
-const READY_NOTE_AFTER: Duration = Duration::from_secs(2);
+pub const READY_NOTE_AFTER: Duration = Duration::from_secs(2);
 
 /// How many passed `progress` entries stay eligible to become a final reply.
 /// Adapters only upgrade the turn's latest text, so the newest few suffice.
 const MAX_OPEN_ENTRIES: usize = 32;
+
+/// What became of one try at delivering an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// One message of the entry went out.
+    Forwarded,
+    /// A send failed and will be tried again.
+    Retrying,
+    /// Parked until the client is usable. Not a try.
+    Waiting,
+    /// Given up on after repeated refusals.
+    Skipped,
+}
+
+/// One delivery step of a forwarded entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryEvent {
+    pub outcome: DeliveryOutcome,
+    /// The conversation entry being forwarded.
+    pub entry: String,
+    /// The service's id of the sent message, once there is one.
+    pub message_id: Option<String>,
+    /// Human-readable, such as which part went out or why a send failed.
+    pub detail: String,
+}
+
+/// Told what the forwarders do, for a transport that shows it. Called inline
+/// on the delivery path, so implementations must not block. `()` ignores it.
+pub trait DeliveryObserver: Send + Sync {
+    fn delivery(&self, _chat: &str, _event: DeliveryEvent) {}
+    /// The chat's forwarder went away, so nothing is stuck on an entry now.
+    fn clear_blocked(&self, _chat: &str) {}
+}
+
+impl DeliveryObserver for () {}
 
 /// The binding a forwarding pass acts for, captured when the pass starts.
 #[derive(Clone, Copy)]
@@ -138,21 +160,21 @@ impl ErrorLog {
 /// `last_forwarded_entry`, render and chunk them, send through the sink, log
 /// each sent chunk as bridge traffic, and persist the new watermark. Stateless
 /// between calls, so a full re-read after a `Lagged` broadcast loses nothing.
-/// Generic over the sink because [`WaSink`]'s `impl Future` methods are not
+/// Generic over the sink because [`Sink`]'s `impl Future` methods are not
 /// object-safe; the host is `Arc<dyn Host>`.
-pub struct Forwarder<S: WaSink> {
-    settings: Arc<Mutex<SettingsStore>>,
-    chats: Arc<Mutex<ChatStore>>,
+pub struct Forwarder<T: Transport, S: Sink> {
+    settings: Arc<Mutex<SettingsStore<T::Settings>>>,
+    chats: Arc<Mutex<ChatStore<T>>>,
     sink: Arc<S>,
     host: Arc<dyn Host>,
     reply_progress: bool,
-    activity: Arc<Activity>,
+    observer: Arc<dyn DeliveryObserver>,
 }
 
-impl<S: WaSink> Forwarder<S> {
+impl<T: Transport, S: Sink> Forwarder<T, S> {
     pub fn new(
-        settings: Arc<Mutex<SettingsStore>>,
-        chats: Arc<Mutex<ChatStore>>,
+        settings: Arc<Mutex<SettingsStore<T::Settings>>>,
+        chats: Arc<Mutex<ChatStore<T>>>,
         sink: Arc<S>,
         host: Arc<dyn Host>,
         reply_progress: bool,
@@ -163,13 +185,13 @@ impl<S: WaSink> Forwarder<S> {
             sink,
             host,
             reply_progress,
-            activity: Arc::new(Activity::default()),
+            observer: Arc::new(()),
         }
     }
 
-    /// Report each delivery into a shared activity record.
-    pub fn with_activity(mut self, activity: Arc<Activity>) -> Self {
-        self.activity = activity;
+    /// Report each delivery to `observer`.
+    pub fn with_observer(mut self, observer: Arc<dyn DeliveryObserver>) -> Self {
+        self.observer = observer;
         self
     }
 
@@ -362,12 +384,9 @@ impl<S: WaSink> Forwarder<S> {
         entry: &EntryView,
         cursor: &mut ForwardCursor,
     ) -> Result<Delivery> {
-        let rendered = match entry.kind.as_str() {
-            "question" => render_question(entry),
-            _ => whatsapp_text::render(&entry.body),
-        };
-        let digest = fingerprint(&rendered);
-        let chunks = whatsapp_text::chunk(&rendered, CHUNK_MAX_CHARS);
+        let Rendered { text, chunks } = T::render(entry);
+        let digest = fingerprint(&text);
+        let prompt = question_prompt(entry);
         let resumed = cursor
             .pending
             .iter()
@@ -386,30 +405,31 @@ impl<S: WaSink> Forwarder<S> {
                 state.failures = 0;
             }
             if !self.still_bound(binding).await {
-                self.activity.clear_blocked(binding.jid);
+                self.observer.clear_blocked(binding.jid);
                 return Ok(Delivery::Rebound);
             }
-            match self.sink.send_text(&chat, chunk).await {
+            let last = state.chunks_sent + 1 == chunks.len();
+            let message = Outgoing {
+                text: chunk,
+                question: prompt.filter(|_| last),
+            };
+            match self.sink.send_rendered(&chat, message).await {
                 Ok(id) => {
                     self.log_sent(binding.jid, binding.conversation, &entry.id, &id, chunk)
                         .await;
                     self.note(
                         binding,
                         &entry.id,
-                        Outcome::Forwarded,
+                        DeliveryOutcome::Forwarded,
                         Some(id),
-                        Some(format!(
-                            "part {} of {}",
-                            state.chunks_sent + 1,
-                            chunks.len()
-                        )),
+                        format!("part {} of {}", state.chunks_sent + 1, chunks.len()),
                     );
                     state.chunks_sent += 1;
                     state.failures = 0;
                     if state.chunks_sent < chunks.len()
                         && !self.save_position(binding, cursor, &state).await?
                     {
-                        self.activity.clear_blocked(binding.jid);
+                        self.observer.clear_blocked(binding.jid);
                         return Ok(Delivery::Rebound);
                     }
                 }
@@ -425,27 +445,27 @@ impl<S: WaSink> Forwarder<S> {
                         self.note(
                             binding,
                             &entry.id,
-                            Outcome::Skipped,
+                            DeliveryOutcome::Skipped,
                             None,
-                            Some(format!(
+                            format!(
                                 "refused {} times, {} of {} parts sent: {error:#}",
                                 state.failures,
                                 state.chunks_sent,
                                 chunks.len(),
-                            )),
+                            ),
                         );
                         return Ok(Delivery::Skipped);
                     }
                     self.note(
                         binding,
                         &entry.id,
-                        Outcome::Retrying,
+                        DeliveryOutcome::Retrying,
                         None,
-                        Some(format!(
+                        format!(
                             "part {} of {}: {error:#}",
                             state.chunks_sent + 1,
                             chunks.len(),
-                        )),
+                        ),
                     );
                     // The retry can still use the position kept in memory.
                     let _ = self.save_position(binding, cursor, &state).await;
@@ -460,19 +480,16 @@ impl<S: WaSink> Forwarder<S> {
         &self,
         binding: Binding<'_>,
         entry: &str,
-        outcome: Outcome,
-        id: Option<String>,
-        detail: Option<String>,
+        outcome: DeliveryOutcome,
+        message_id: Option<String>,
+        detail: String,
     ) {
-        self.activity.outbound(
+        self.observer.delivery(
             binding.jid,
-            OutboundEvent {
+            DeliveryEvent {
                 outcome,
-                id,
-                entry: Some(entry.to_string()),
-                in_reply_to: None,
-                in_reply_to_seq: None,
-                attempt: None,
+                entry: entry.to_string(),
+                message_id,
                 detail,
             },
         );
@@ -490,9 +507,9 @@ impl<S: WaSink> Forwarder<S> {
         self.note(
             binding,
             entry,
-            Outcome::Waiting,
+            DeliveryOutcome::Waiting,
             None,
-            Some("waiting for WhatsApp to reconnect".to_string()),
+            format!("waiting for {} to reconnect", T::NAME),
         );
         ready.await
     }
@@ -511,14 +528,16 @@ impl<S: WaSink> Forwarder<S> {
             state.failures, state.chunks_sent,
         );
         eprintln!(
-            "mobile-chat: whatsapp skipped entry {} of conversation {}: {note}",
-            state.id, binding.conversation
+            "mobile-chat: {} skipped entry {} of conversation {}: {note}",
+            T::LOG_TAG,
+            state.id,
+            binding.conversation
         );
         let now = chrono::Utc::now();
         let record = LogRecord {
             ts: now.to_rfc3339(),
             ts_unix: now.timestamp().max(0) as u64,
-            id: new_id(),
+            id: new_id(T::ID_PREFIX),
             chat: binding.jid.to_string(),
             sender: binding.jid.to_string(),
             sender_lid: None,
@@ -568,7 +587,8 @@ impl<S: WaSink> Forwarder<S> {
     /// notification until the binding disappears and the manager aborts the
     /// task. Runs until the broadcast closes and no re-subscription succeeds.
     /// After a failed pass only the backoff timer retries: notifications that
-    /// arrive meanwhile are absorbed by the next pass.
+    /// arrive meanwhile are absorbed by the next pass. A delay the server asked
+    /// for stands in for the backoff's, which then does not grow.
     pub async fn run(
         self: Arc<Self>,
         jid: String,
@@ -584,11 +604,16 @@ impl<S: WaSink> Forwarder<S> {
                 Err(error) => {
                     if let Some(suppressed) = errors.admit(Instant::now()) {
                         eprintln!(
-                            "mobile-chat: whatsapp forward for conversation {conversation}: \
-                             {error:#} ({suppressed} similar suppressed)"
+                            "mobile-chat: {} forward for conversation {conversation}: \
+                             {error:#} ({suppressed} similar suppressed)",
+                            T::LOG_TAG
                         );
                     }
-                    tokio::time::sleep(backoff.next_delay()).await;
+                    let delay = match SendFailure::retry_after_of(&error) {
+                        Some(asked) => asked.max(RETRY_INTERVAL),
+                        None => backoff.next_delay(),
+                    };
+                    tokio::time::sleep(delay).await;
                     if let Some(receiver) = &mut updates {
                         loop {
                             match receiver.try_recv() {
@@ -620,6 +645,17 @@ impl<S: WaSink> Forwarder<S> {
             }
         }
     }
+}
+
+/// The question an entry still needs answered, for its last message.
+fn question_prompt(entry: &EntryView) -> Option<QuestionPrompt<'_>> {
+    let question = entry.question.as_ref()?;
+    (entry.kind == "question" && question.status == QuestionStatus::Pending).then_some(
+        QuestionPrompt {
+            entry: &entry.id,
+            options: &question.options,
+        },
+    )
 }
 
 /// Whether an assistant entry goes out: final answers (`reply` from structured
@@ -658,47 +694,20 @@ pub fn primed_cursor<'a>(
     (watermark, open)
 }
 
-/// The question text, following the plan's shape exactly:
-///
-/// ```text
-/// *Question from claude*
-/// Where should we run this?
-///
-/// 1. Local
-/// 2. Remote
-///
-/// Reply /agent 1, or /agent <your answer>, or /agent cancel
-/// ```
-pub fn render_question(entry: &EntryView) -> String {
-    let mut out = format!("*Question from {}*\n", entry.agent_name);
-    out.push_str(&whatsapp_text::render(&entry.body));
-    if let Some(question) = &entry.question
-        && !question.options.is_empty()
-    {
-        out.push_str("\n\n");
-        for (index, option) in question.options.iter().enumerate() {
-            out.push_str(&format!("{}. {}\n", index + 1, option));
-        }
-        out.pop();
-    }
-    out.push_str("\n\nReply /agent 1, or /agent <your answer>, or /agent cancel");
-    out
-}
-
 /// Owns the one-task-per-binding forwarders: reconciles the running set
 /// against `settings.json` on every [`ForwarderSet::sync`], so a newly bound
 /// chat acquires a forwarder and an unbound or re-bound chat loses or
 /// replaces its task. [`ForwarderSet::supervise`] runs that reconciliation on
 /// an interval for the process lifetime.
-pub struct ForwarderSet<S: WaSink> {
-    settings: Arc<Mutex<SettingsStore>>,
-    chats: Arc<Mutex<ChatStore>>,
+pub struct ForwarderSet<T: Transport, S: Sink> {
+    settings: Arc<Mutex<SettingsStore<T::Settings>>>,
+    chats: Arc<Mutex<ChatStore<T>>>,
     sink: Arc<S>,
     host: Arc<dyn Host>,
     reply_progress: bool,
     running: HashMap<String, RunningForwarder>,
     wake: Arc<Notify>,
-    activity: Arc<Activity>,
+    observer: Arc<dyn DeliveryObserver>,
 }
 
 struct RunningForwarder {
@@ -708,10 +717,10 @@ struct RunningForwarder {
     task: JoinHandle<()>,
 }
 
-impl<S: WaSink + 'static> ForwarderSet<S> {
+impl<T: Transport, S: Sink + 'static> ForwarderSet<T, S> {
     pub fn new(
-        settings: Arc<Mutex<SettingsStore>>,
-        chats: Arc<Mutex<ChatStore>>,
+        settings: Arc<Mutex<SettingsStore<T::Settings>>>,
+        chats: Arc<Mutex<ChatStore<T>>>,
         sink: Arc<S>,
         host: Arc<dyn Host>,
         reply_progress: bool,
@@ -724,13 +733,13 @@ impl<S: WaSink + 'static> ForwarderSet<S> {
             reply_progress,
             running: HashMap::new(),
             wake: Arc::new(Notify::new()),
-            activity: Arc::new(Activity::default()),
+            observer: Arc::new(()),
         }
     }
 
-    /// Report deliveries into a shared activity record.
-    pub fn with_activity(mut self, activity: Arc<Activity>) -> Self {
-        self.activity = activity;
+    /// Report deliveries to `observer`.
+    pub fn with_observer(mut self, observer: Arc<dyn DeliveryObserver>) -> Self {
+        self.observer = observer;
         self
     }
 
@@ -752,7 +761,7 @@ impl<S: WaSink + 'static> ForwarderSet<S> {
             .lock()
             .await
             .get()
-            .chats
+            .chats()
             .iter()
             .filter_map(|(jid, chat)| {
                 Some((
@@ -777,7 +786,7 @@ impl<S: WaSink + 'static> ForwarderSet<S> {
                 && !running.task.is_finished();
             if !keep {
                 running.task.abort();
-                self.activity.clear_blocked(jid);
+                self.observer.clear_blocked(jid);
             }
             keep
         });
@@ -794,7 +803,7 @@ impl<S: WaSink + 'static> ForwarderSet<S> {
                     self.host.clone(),
                     self.reply_progress,
                 )
-                .with_activity(self.activity.clone()),
+                .with_observer(self.observer.clone()),
             );
             let updates = self.host.subscribe(&owner).await;
             let task_jid = jid.clone();
@@ -835,11 +844,8 @@ impl<S: WaSink + 'static> ForwarderSet<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::MediaRef;
-    use crate::settings::Settings;
-    use crate::{ConversationView, EntryView, QuestionStatus};
-    use std::collections::HashMap;
-    use std::path::Path;
+    use crate::host::{ConversationView, QuestionView, SendRequest};
+    use crate::testing::{ChatStore, Settings, SettingsStore, TestTransport};
     use std::sync::Mutex as StdMutex;
 
     const JID: &str = "5511987654321@s.whatsapp.net";
@@ -896,8 +902,8 @@ mod tests {
         }
     }
 
-    impl crate::client::WaSink for RecordingSink {
-        async fn send_text(&self, chat: &crate::client::ChatId, text: &str) -> Result<String> {
+    impl Sink for RecordingSink {
+        async fn send_text(&self, chat: &ChatId, text: &str) -> Result<String> {
             *self.attempts.lock().unwrap() += 1;
             if *self.offline.lock().unwrap() {
                 return Err(SendFailure::new(SendFailureKind::Unavailable, "offline").into());
@@ -930,10 +936,6 @@ mod tests {
 
         async fn ready(&self) -> Result<bool> {
             Ok(std::mem::take(&mut *self.waited.lock().unwrap()))
-        }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
         }
     }
 
@@ -1034,7 +1036,7 @@ mod tests {
             &'a self,
             _owner: &'a str,
             _conversation: &'a str,
-            _send: crate::SendRequest,
+            _send: SendRequest,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async { Ok(()) })
         }
@@ -1099,7 +1101,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn forwarder(&self) -> Forwarder<RecordingSink> {
+        fn forwarder(&self) -> Forwarder<TestTransport, RecordingSink> {
             Forwarder::new(
                 self.settings.clone(),
                 self.chats.clone(),
@@ -1116,7 +1118,7 @@ mod tests {
         }
 
         /// The bridge-traffic log records (from_me with origin "agent").
-        fn sent_records(&self) -> Vec<crate::store::LogRecord> {
+        fn sent_records(&self) -> Vec<LogRecord> {
             let name = {
                 let settings: Settings =
                     serde_json::from_slice(&std::fs::read(&self.settings_path).unwrap()).unwrap();
@@ -1138,7 +1140,7 @@ mod tests {
             contents
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
-                .filter(|record: &crate::store::LogRecord| record.from_me)
+                .filter(|record: &LogRecord| record.from_me)
                 .collect()
         }
     }
@@ -1161,7 +1163,7 @@ mod tests {
             body: body.to_string(),
             role: "assistant".to_string(),
             agent_name: "claude".to_string(),
-            question: Some(crate::QuestionView {
+            question: Some(QuestionView {
                 options: options.iter().map(ToString::to_string).collect(),
                 status: QuestionStatus::Pending,
             }),
@@ -1185,67 +1187,6 @@ mod tests {
                 question("q1", "Where should we run this?", &["Local", "Remote"]),
             ],
         }
-    }
-
-    #[test]
-    fn question_rendering_matches_the_plan_shape() {
-        let rendered = render_question(&question(
-            "q1",
-            "Where should we run this?",
-            &["Local", "Remote"],
-        ));
-        assert_eq!(
-            rendered,
-            "*Question from claude*\n\
-            Where should we run this?\n\n\
-            1. Local\n\
-            2. Remote\n\n\
-            Reply /agent 1, or /agent <your answer>, or /agent cancel"
-        );
-    }
-
-    #[tokio::test]
-    async fn forwards_message_progress_and_question_and_logs_sends() {
-        let fixture = fixture(true);
-        fixture.host.bind(transcript());
-        let forwarded = fixture
-            .forwarder()
-            .forward_once(JID, OWNER, CONV)
-            .await
-            .unwrap();
-        assert_eq!(forwarded, 3, "message, progress and question all forward");
-
-        let bodies = fixture.sink.bodies();
-        assert_eq!(bodies[0], "The build is *green*.");
-        assert_eq!(bodies[1], "Still testing...");
-        assert_eq!(
-            bodies[2],
-            "*Question from claude*\nWhere should we run this?\n\n1. Local\n2. Remote\n\nReply /agent 1, or /agent <your answer>, or /agent cancel"
-        );
-        // The user entry never forwards.
-        assert!(!bodies.iter().any(|body| body.contains("ignored")));
-
-        // The watermark advanced past the last assistant entry.
-        assert_eq!(fixture.last_forwarded().as_deref(), Some("q1"));
-
-        // Every send is logged as bridge traffic with conversation and entry.
-        let records = fixture.sent_records();
-        assert_eq!(records.len(), 3);
-        assert!(
-            records
-                .iter()
-                .all(|record| record.origin.as_deref() == Some("agent"))
-        );
-        assert!(
-            records
-                .iter()
-                .all(|record| record.conversation.as_deref() == Some(CONV))
-        );
-        let entry_ids: Vec<_> = records
-            .iter()
-            .map(|record| record.entry.as_deref().unwrap())
-            .collect();
-        assert_eq!(entry_ids, vec!["m1", "p1", "q1"]);
     }
 
     #[tokio::test]
@@ -1375,33 +1316,6 @@ mod tests {
         assert_eq!(fixture.last_forwarded().as_deref(), Some("m2"));
 
         task.abort();
-    }
-
-    #[tokio::test]
-    async fn long_bodies_chunk_with_markers() {
-        let fixture = fixture(true);
-        let long = "word ".repeat(2000);
-        fixture.host.bind(ConversationView {
-            entries: vec![entry("m1", "message", &long)],
-            ..ConversationView::default()
-        });
-        assert_eq!(
-            fixture
-                .forwarder()
-                .forward_once(JID, OWNER, CONV)
-                .await
-                .unwrap(),
-            1
-        );
-        let bodies = fixture.sink.bodies();
-        assert!(
-            bodies.len() > 1,
-            "the body must chunk: {} chunks",
-            bodies.len()
-        );
-        assert!(bodies[0].ends_with("(1/2)") || bodies[0].contains("(1/"));
-        let total: usize = bodies.iter().map(|body| body.chars().count()).sum();
-        assert!(total > 2000 * 5, "no chunk lost: {total}");
     }
 
     fn view(entries: Vec<EntryView>) -> ConversationView {
@@ -1677,18 +1591,14 @@ mod tests {
         sent: StdMutex<Vec<String>>,
     }
 
-    impl crate::client::WaSink for RebindingSink {
-        async fn send_text(&self, _chat: &crate::client::ChatId, text: &str) -> Result<String> {
+    impl Sink for RebindingSink {
+        async fn send_text(&self, _chat: &ChatId, text: &str) -> Result<String> {
             self.sent.lock().unwrap().push(text.to_string());
             self.settings
                 .lock()
                 .await
                 .set_binding(JID, "conv2", OWNER)?;
             Ok("wa-msg".to_string())
-        }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
         }
     }
 
@@ -1741,7 +1651,7 @@ mod tests {
             &'a self,
             _owner: &'a str,
             _conversation: &'a str,
-            _send: crate::SendRequest,
+            _send: SendRequest,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async { Ok(()) })
         }
@@ -1791,7 +1701,7 @@ mod tests {
     }
 
     /// Records from the chat log whose origin marks a skipped entry.
-    fn skip_records(fixture: &Fixture) -> Vec<crate::store::LogRecord> {
+    fn skip_records(fixture: &Fixture) -> Vec<LogRecord> {
         fixture
             .sent_records()
             .into_iter()
@@ -2098,16 +2008,12 @@ mod tests {
         }
     }
 
-    impl crate::client::WaSink for SendParkedSink {
-        async fn send_text(&self, _chat: &crate::client::ChatId, text: &str) -> Result<String> {
+    impl Sink for SendParkedSink {
+        async fn send_text(&self, _chat: &ChatId, text: &str) -> Result<String> {
             self.parked.notify_one();
             self.gate.notified().await;
             self.sent.lock().unwrap().push(text.to_string());
             Ok("wa-msg".to_string())
-        }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
         }
     }
 
@@ -2254,24 +2160,23 @@ mod tests {
         }
     }
 
-    impl crate::client::WaSink for ParkedSink {
+    impl Sink for ParkedSink {
         async fn ready(&self) -> Result<bool> {
             self.parked.notify_one();
             self.gate.notified().await;
             Ok(true)
         }
 
-        async fn send_text(&self, _chat: &crate::client::ChatId, text: &str) -> Result<String> {
+        async fn send_text(&self, _chat: &ChatId, text: &str) -> Result<String> {
             self.sent.lock().unwrap().push(text.to_string());
             Ok("wa-msg".to_string())
         }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
-        }
     }
 
-    fn parked_forwarder(fixture: &Fixture, sink: &Arc<ParkedSink>) -> Arc<Forwarder<ParkedSink>> {
+    fn parked_forwarder(
+        fixture: &Fixture,
+        sink: &Arc<ParkedSink>,
+    ) -> Arc<Forwarder<TestTransport, ParkedSink>> {
         Arc::new(Forwarder::new(
             fixture.settings.clone(),
             fixture.chats.clone(),
@@ -2532,168 +2437,144 @@ mod tests {
         assert_eq!(set.running_len(), 0, "an unbound chat loses its forwarder");
     }
 
-    fn outbound(activity: &Activity) -> Vec<(Outcome, Option<String>)> {
-        activity
-            .backfill(0, usize::MAX, usize::MAX)
-            .events
-            .iter()
-            .filter_map(|event| match &event.body {
-                crate::activity::EventBody::Outbound(outbound) => {
-                    Some((outbound.outcome, outbound.entry.clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
+    /// The question entry id and options a message carried.
+    type Asked = Option<(String, Vec<String>)>;
 
-    #[tokio::test]
-    async fn a_forwarded_entry_is_reported_with_its_message_id() {
-        let fixture = fixture(true);
-        fixture
-            .host
-            .bind(view(vec![entry("e1", "reply", "the answer")]));
-        let activity = Arc::new(Activity::default());
-        let forwarder = fixture.forwarder().with_activity(activity.clone());
-        forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
-        assert_eq!(
-            outbound(&activity),
-            [(Outcome::Forwarded, Some("e1".to_string()))]
-        );
-        let held = activity.chat_events(JID, 1, usize::MAX);
-        let crate::activity::EventBody::Outbound(sent) = &held.events[0].body else {
-            panic!("an outbound event");
-        };
-        assert_eq!(sent.id.as_deref(), Some("wa-msg-0"));
-    }
-
-    #[tokio::test]
-    async fn a_failing_send_shows_the_chat_blocked_until_it_clears() {
-        let fixture = fixture(true);
-        fixture
-            .host
-            .bind(view(vec![entry("e1", "reply", "the answer")]));
-        fixture.sink.set_offline(true);
-        let activity = Arc::new(Activity::default());
-        let forwarder = fixture.forwarder().with_activity(activity.clone());
-        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
-        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
-        let blocked = activity.overview().chats[0].blocked.clone().unwrap();
-        assert_eq!((blocked.entry.as_str(), blocked.attempts), ("e1", 2));
-        assert!(blocked.detail.unwrap().contains("offline"));
-
-        fixture.sink.set_offline(false);
-        forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
-        assert_eq!(activity.overview().chats[0].blocked, None);
-        assert_eq!(outbound(&activity).last().unwrap().0, Outcome::Forwarded);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_skipped_entry_is_reported_and_stops_blocking() {
-        let fixture = fixture(true);
-        fixture.host.bind(view(vec![
-            entry("bad", "reply", "POISON"),
-            entry("good", "reply", "the next answer"),
-        ]));
-        fixture.sink.fail_containing("POISON");
-        let activity = Arc::new(Activity::default());
-        let forwarder = fixture.forwarder().with_activity(activity.clone());
-        for _ in 0..MAX_ENTRY_FAILURES {
-            let _ = forwarder.forward_once(JID, OWNER, CONV).await;
-        }
-        let events = outbound(&activity);
-        assert!(events.contains(&(Outcome::Skipped, Some("bad".to_string()))));
-        assert_eq!(
-            events.last(),
-            Some(&(Outcome::Forwarded, Some("good".to_string())))
-        );
-        assert_eq!(activity.overview().chats[0].blocked, None);
-    }
-
-    /// Parks in `ready` until released, as a client that is down does.
+    /// Records the question each rendered message carried, or fails
+    /// asking for `retry_after`.
     #[derive(Default)]
-    struct OutageSink {
-        release: Notify,
-        sent: StdMutex<Vec<String>>,
+    struct RenderedSink {
+        sent: StdMutex<Vec<Asked>>,
+        retry_after: StdMutex<Option<Duration>>,
+        attempts: StdMutex<usize>,
     }
 
-    impl crate::client::WaSink for OutageSink {
-        async fn ready(&self) -> Result<bool> {
-            self.release.notified().await;
-            Ok(true)
+    impl Sink for RenderedSink {
+        async fn send_text(&self, _chat: &ChatId, _text: &str) -> Result<String> {
+            panic!("forwarded entries go through send_rendered")
         }
 
-        async fn send_text(&self, _chat: &ChatId, text: &str) -> Result<String> {
-            self.sent.lock().unwrap().push(text.to_string());
-            Ok("wa-parked".to_string())
-        }
-
-        async fn download(&self, _media: &MediaRef, _to: &Path) -> Result<u64> {
-            Ok(0)
+        async fn send_rendered(&self, _chat: &ChatId, message: Outgoing<'_>) -> Result<String> {
+            *self.attempts.lock().unwrap() += 1;
+            if let Some(delay) = *self.retry_after.lock().unwrap() {
+                return Err(SendFailure::new(SendFailureKind::Unknown, "slow down")
+                    .with_retry_after(delay)
+                    .into());
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(
+                message
+                    .question
+                    .map(|question| (question.entry.to_string(), question.options.to_vec())),
+            );
+            Ok(format!("id-{}", sent.len()))
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_send_parked_on_an_outage_shows_the_chat_blocked() {
-        let fixture = fixture(true);
-        fixture
-            .host
-            .bind(view(vec![entry("e1", "reply", "the answer")]));
-        let sink = Arc::new(OutageSink::default());
-        let activity = Arc::new(Activity::default());
-        let forwarder = Arc::new(
-            Forwarder::new(
-                fixture.settings.clone(),
-                fixture.chats.clone(),
-                sink.clone(),
-                fixture.host.clone(),
-                true,
-            )
-            .with_activity(activity.clone()),
-        );
-        let task = tokio::spawn({
-            let forwarder = forwarder.clone();
-            async move { forwarder.forward_once(JID, OWNER, CONV).await }
-        });
-        tokio::time::sleep(READY_NOTE_AFTER + Duration::from_millis(10)).await;
-        let blocked = activity.overview().chats[0].blocked.clone().unwrap();
-        assert_eq!(blocked.attempts, 0, "waiting for a connection is not a try");
-        assert!(blocked.detail.unwrap().contains("reconnect"));
-
-        sink.release.notify_one();
-        task.await.unwrap().unwrap();
-        assert_eq!(activity.overview().chats[0].blocked, None);
-        assert_eq!(sink.sent.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn unbinding_a_blocked_chat_clears_its_blocked_state() {
-        let fixture = fixture(true);
-        fixture
-            .host
-            .bind(view(vec![entry("e1", "reply", "the answer")]));
-        fixture.sink.set_offline(true);
-        let activity = Arc::new(Activity::default());
-        let mut set = ForwarderSet::new(
+    fn rendered_forwarder(
+        fixture: &Fixture,
+        sink: &Arc<RenderedSink>,
+    ) -> Forwarder<TestTransport, RenderedSink> {
+        Forwarder::new(
             fixture.settings.clone(),
             fixture.chats.clone(),
-            fixture.sink.clone(),
+            sink.clone(),
             fixture.host.clone(),
             true,
         )
-        .with_activity(activity.clone());
-        set.sync().await.unwrap();
-        let shown = activity.clone();
-        wait_for(move || {
-            shown
-                .overview()
-                .chats
-                .first()
-                .is_some_and(|chat| chat.blocked.is_some())
-        })
-        .await;
-        fixture.settings.lock().await.clear_binding(JID).unwrap();
-        set.sync().await.unwrap();
-        assert_eq!(activity.overview().chats[0].blocked, None);
+    }
+
+    #[tokio::test]
+    async fn only_the_last_message_of_a_pending_question_carries_it() {
+        let fixture = fixture(true);
+        let mut answered = question("q2", "Again?", &["Yes"]);
+        answered.question.as_mut().unwrap().status = QuestionStatus::Answered;
+        fixture.host.bind(view(vec![
+            entry("m1", "reply", "plain"),
+            question("q1", &"word ".repeat(1200), &["Local", "Remote"]),
+            answered,
+        ]));
+        let sink = Arc::new(RenderedSink::default());
+        let forwarder = rendered_forwarder(&fixture, &sink);
+        assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 3);
+        let asked = (
+            "q1".to_string(),
+            vec!["Local".to_string(), "Remote".to_string()],
+        );
+        assert_eq!(*sink.sent.lock().unwrap(), [None, None, Some(asked), None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_the_server_asked_for_replaces_the_backoff() {
+        let fixture = fixture(true);
+        fixture
+            .host
+            .bind(view(vec![entry("m1", "reply", "answer")]));
+        let sink = Arc::new(RenderedSink::default());
+        *sink.retry_after.lock().unwrap() = Some(Duration::from_secs(40));
+        let forwarder = Arc::new(rendered_forwarder(&fixture, &sink));
+        let receiver = fixture.host.subscribe();
+        let task = tokio::spawn(async move {
+            forwarder
+                .run(JID.into(), OWNER.into(), CONV.into(), Some(receiver))
+                .await
+        });
+        let attempts = || *sink.attempts.lock().unwrap();
+        tokio::time::sleep(Duration::from_secs(39)).await;
+        assert_eq!(attempts(), 1, "not before the server allows it");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(attempts(), 2);
+
+        // A delay under the first backoff step cannot make it spin.
+        *sink.retry_after.lock().unwrap() = Some(Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(attempts(), 3);
+        tokio::time::sleep(RETRY_INTERVAL - Duration::from_secs(2)).await;
+        assert_eq!(attempts(), 3);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(attempts(), 4);
+        task.abort();
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver(StdMutex<Vec<(String, DeliveryEvent)>>);
+
+    impl DeliveryObserver for RecordingObserver {
+        fn delivery(&self, chat: &str, event: DeliveryEvent) {
+            self.0.lock().unwrap().push((chat.to_string(), event));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_observer_is_told_of_retries_and_deliveries() {
+        let fixture = fixture(true);
+        fixture
+            .host
+            .bind(view(vec![entry("m1", "reply", "answer")]));
+        fixture.sink.set_offline(true);
+        let observer = Arc::new(RecordingObserver::default());
+        let forwarder = fixture.forwarder().with_observer(observer.clone());
+        assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
+        fixture.sink.set_offline(false);
+        forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+        let event = |outcome, message_id: Option<&str>, detail: &str| {
+            (
+                JID.to_string(),
+                DeliveryEvent {
+                    outcome,
+                    entry: "m1".to_string(),
+                    message_id: message_id.map(ToString::to_string),
+                    detail: detail.to_string(),
+                },
+            )
+        };
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [
+                event(DeliveryOutcome::Retrying, None, "part 1 of 1: offline"),
+                event(DeliveryOutcome::Forwarded, Some("wa-msg-0"), "part 1 of 1"),
+            ]
+        );
     }
 
     async fn wait_for(condition: impl Fn() -> bool) {

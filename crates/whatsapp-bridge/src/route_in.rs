@@ -16,23 +16,26 @@
 //! waits without a bound: media downloads, replies, and LID lookups all have
 //! timeouts, so a stalled client cannot hold up the queue behind them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+
+use bridge_core::ids::{fingerprint, new_id};
+use bridge_core::store::{ChatDir, LogRecord, MediaRecord};
+use bridge_core::transport::Transport;
 
 use crate::activity::{Activity, OutboundEvent, Outcome};
 use crate::client::{Inbound, MEDIA_DOWNLOAD_TIMEOUT, WaSink};
 use crate::command::{self, AutoReplyGate, Command, Identity};
 use crate::discovery::ChatRegistry;
 use crate::media::{self, MediaInfo};
-use crate::settings::SettingsStore;
-use crate::store::{ChatDir, ChatStore, LogRecord, MediaRecord};
+use crate::settings::{SenderSettings, SettingsStore};
+use crate::transport::ChatStore;
 use crate::{
     BridgeConfig, ConversationView, EntryView, Host, QuestionStatus, Resolved, SendRequest,
+    WhatsApp,
 };
 
 /// The fixed framing every WhatsApp prompt is wrapped in before it reaches an
@@ -647,7 +650,7 @@ impl<S: WaSink> Router<S> {
             log_path.display(),
         );
         let send = SendRequest {
-            id: new_id(),
+            id: new_id(WhatsApp::ID_PREFIX),
             fingerprint: fingerprint(&envelope),
             body: envelope,
             question: None,
@@ -705,7 +708,7 @@ impl<S: WaSink> Router<S> {
         let multiple = pending.len() > 1;
         let confirmation = multiple.then(|| question_name(&question_entry.body));
         let send = SendRequest {
-            id: new_id(),
+            id: new_id(WhatsApp::ID_PREFIX),
             fingerprint: fingerprint(&body),
             body,
             question: Some(question_entry.id.clone()),
@@ -758,7 +761,7 @@ impl<S: WaSink> Router<S> {
         };
         let body = "(cancelled from WhatsApp)".to_string();
         let send = SendRequest {
-            id: new_id(),
+            id: new_id(WhatsApp::ID_PREFIX),
             fingerprint: fingerprint(&body),
             body,
             question: Some(question.id.clone()),
@@ -986,23 +989,6 @@ pub(crate) async fn confirmed_lid_phone<S: WaSink>(sink: &S, lid: &str) -> Resul
         .then_some(reverse.phone))
 }
 
-/// A fresh message id for a bridge-originated send: nanosecond timestamp
-/// plus a process-local counter, filesystem-safe.
-pub(crate) fn new_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("wa-{nanos:016x}-{counter:04x}")
-}
-
-/// The content fingerprint of an idempotency pair: sha256 hex of the body.
-pub(crate) fn fingerprint(body: &str) -> String {
-    format!("{:x}", Sha256::digest(body.as_bytes()))
-}
-
 /// How the answer confirmation names the question it answered: the question
 /// body's first line, trimmed.
 fn question_name(question_body: &str) -> String {
@@ -1017,6 +1003,7 @@ mod tests {
     use crate::client::{InboundKind, MediaRef};
     use crate::settings::Settings;
     use chrono::{TimeZone, Utc};
+    use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::Arc;
@@ -1101,7 +1088,7 @@ mod tests {
         }
     }
 
-    impl crate::client::WaSink for RecordingSink {
+    impl crate::client::Sink for RecordingSink {
         async fn send_text(&self, chat: &crate::client::ChatId, text: &str) -> Result<String> {
             if *self.stall_send.lock().unwrap() {
                 std::future::pending::<()>().await;
@@ -1111,7 +1098,9 @@ mod tests {
             sent.push((chat.0.clone(), text.to_string()));
             Ok(id)
         }
+    }
 
+    impl crate::client::WaSink for RecordingSink {
         async fn lid_mapping(&self, jid: &str) -> Result<Option<crate::client::LidMapping>> {
             if *self.stall_lookup.lock().unwrap() {
                 std::future::pending::<()>().await;
@@ -1399,7 +1388,7 @@ mod tests {
             .expect("chat directory indexed")
     }
 
-    fn log_lines(fixture: &Fixture) -> Vec<crate::store::LogRecord> {
+    fn log_lines(fixture: &Fixture) -> Vec<bridge_core::store::LogRecord> {
         let log = fixture
             .root
             .path()
@@ -1458,7 +1447,7 @@ mod tests {
             .settings
             .lock()
             .await
-            .set_binding(JID, CONV, OWNER)
+            .set_binding_at(JID, CONV, OWNER, None, Vec::new())
             .unwrap();
         // NotLoaded: the host knows nothing about the binding.
         fixture
@@ -1775,7 +1764,7 @@ mod tests {
         }
     }
 
-    fn find_record(fixture: &Fixture, id: &str) -> crate::store::LogRecord {
+    fn find_record(fixture: &Fixture, id: &str) -> bridge_core::store::LogRecord {
         log_lines(fixture)
             .into_iter()
             .find(|line| line.id == id)
@@ -1961,7 +1950,7 @@ mod tests {
             .join("whatsapp/chats")
             .join(&dir_name)
             .join("meta.json");
-        let meta: crate::store::ChatMeta =
+        let meta: bridge_core::store::ChatMeta =
             serde_json::from_slice(&std::fs::read(meta_path).unwrap()).unwrap();
         assert_eq!(meta.kind, "group");
         assert_eq!(meta.display_name, JID);
@@ -2797,7 +2786,7 @@ mod tests {
             .settings
             .lock()
             .await
-            .set_binding(JID, CONV, OWNER)
+            .set_binding_at(JID, CONV, OWNER, None, Vec::new())
             .unwrap();
         for (id, set) in [("not-loaded", 0), ("stopped", 1), ("missing", 2)] {
             match set {
@@ -3869,7 +3858,7 @@ mod tests {
         f.settings
             .lock()
             .await
-            .set_binding(&chat, CONV, OWNER)
+            .set_binding_at(&chat, CONV, OWNER, None, Vec::new())
             .unwrap();
         if restart == Some(3) {
             contact_restart(&mut f, &activity, shape);
@@ -3916,7 +3905,7 @@ mod tests {
                 "{shape:?} pre={pre} allow_first={allow_first} restart={restart:?}: trust is the remedy"
             );
         }
-        let forwarder = crate::route_out::Forwarder::new(
+        let forwarder = crate::transport::Forwarder::new(
             f.settings.clone(),
             f.chats.clone(),
             f.sink.clone(),
