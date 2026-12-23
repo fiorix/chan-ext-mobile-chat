@@ -1,6 +1,6 @@
-//! The WhatsApp bridge integration: the [`Host`] implementation over
-//! [`AppState`], process-wide startup wiring, the status payload pushed to
-//! control sockets, and the control-socket actions (`whatsapp_*`).
+//! The WhatsApp bridge integration: process-wide startup wiring, the status
+//! payload pushed to control sockets, and the control-socket actions
+//! (`whatsapp_*`).
 //!
 //! The bridge is constructed once next to [`AppState`], not per tenant, but
 //! bindings name an `(owner, conversation)` pair, so a chat bound in one
@@ -15,9 +15,7 @@
 //!   `WaClient` sink. [`drive_connection`] mirrors `Supervisor::start` and
 //!   publishes each new client into a watch that [`SharedSink`] reads.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -30,7 +28,7 @@ use whatsapp_bridge::activity::Activity;
 use whatsapp_bridge::client::{
     self, ConnEvent, LidMapping, MediaRef, SendFailure, SendFailureKind, Sink, WaSink,
 };
-use whatsapp_bridge::command::{AutoReplyGate, REPLY_NO_AGENT};
+use whatsapp_bridge::command::AutoReplyGate;
 use whatsapp_bridge::discovery::ChatRegistry;
 use whatsapp_bridge::inbound::InboundGate;
 use whatsapp_bridge::pairing::{Effect, Pairing, Phase as PairPhase, Snapshot};
@@ -39,13 +37,9 @@ use whatsapp_bridge::settings::{SenderSettings, SettingsStore};
 use whatsapp_bridge::transport::{ChatMeta, ChatStore, ForwarderSet, primed_cursor};
 #[cfg(unix)]
 use whatsapp_bridge::watch::WatchServer;
-use whatsapp_bridge::{
-    Bridge, BridgeConfig, ConversationView, EntryView, Host, QuestionStatus, QuestionView,
-    Resolved, SendRequest, State,
-};
+use whatsapp_bridge::{Bridge, BridgeConfig, Host, State};
 use whatsapp_rust::prelude::*;
 
-use crate::model::{Conversation, Delivery, Entry, Phase, QuestionStatus as ModelQuestionStatus};
 use crate::{AppState, Tenant};
 
 /// How long to wait before reconnecting after a transport end, so a refusing
@@ -72,154 +66,6 @@ const GROUP_NAMES_TIMEOUT: Duration = Duration::from_secs(20);
 /// Most events and bytes one Activity backfill returns.
 const WATCH_BACKFILL_EVENTS: usize = 1000;
 const WATCH_BACKFILL_BYTES: usize = 2 * 1024 * 1024;
-
-impl Host for AppState {
-    fn resolve<'a>(
-        &'a self,
-        owner: &'a str,
-        conversation: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Resolved> + Send + 'a>> {
-        Box::pin(async move {
-            let (tenant, chat) = {
-                let tenants = self.tenants.lock().expect("tenants lock");
-                let Some(tenant) = tenants.get(owner) else {
-                    return Resolved::NotLoaded;
-                };
-                let Ok(chat) = tenant.get(conversation) else {
-                    return Resolved::Missing;
-                };
-                (Arc::clone(tenant), chat)
-            };
-            let data = chat.data();
-            if !tenant.runtime.active.load(Ordering::Acquire)
-                || data.run.phase.ended()
-                || data.run.phase == Phase::Stopping
-            {
-                return Resolved::Stopped;
-            }
-            Resolved::Found(ConversationView {
-                title: data.title.clone(),
-                phase: phase_label(&data.run.phase),
-                queue_depth: data
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.role == "user" && entry.delivery != Some(Delivery::Read))
-                    .count(),
-                pending_questions: data.pending_questions(),
-                streaming: data.entries.iter().any(|entry| entry.kind == "stream"),
-                entries: data
-                    .entries
-                    .iter()
-                    // A streamed entry is mutable. Do not advance the outbound
-                    // watermark beyond it until the provider commits its text.
-                    .take_while(|entry| entry.kind != "stream")
-                    .map(|entry| entry_view(&data, entry))
-                    .collect(),
-            })
-        })
-    }
-
-    fn send<'a>(
-        &'a self,
-        owner: &'a str,
-        conversation: &'a str,
-        send: SendRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let chat = {
-                let tenants = self.tenants.lock().expect("tenants lock");
-                // Never create a tenant from WhatsApp: a binding whose tenant
-                // was never loaded is the same honest "no agent running" the
-                // bridge auto-replies for a stopped agent.
-                let tenant = tenants.get(owner).with_context(|| REPLY_NO_AGENT)?;
-                tenant.get(conversation)?
-            };
-            // Chat::send enforces the (id, fingerprint) idempotency receipts,
-            // so WhatsApp retries dedupe exactly like control-socket retries.
-            chat.send(
-                send.id,
-                send.fingerprint,
-                send.body,
-                send.question,
-                send.cancel,
-            )
-            .await?;
-            Ok(())
-        })
-    }
-
-    fn subscribe<'a>(
-        &'a self,
-        owner: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<broadcast::Receiver<()>>> + Send + 'a>> {
-        Box::pin(async move {
-            self.tenants
-                .lock()
-                .expect("tenants lock")
-                .get(owner)
-                .map(|tenant| tenant.updates.subscribe())
-        })
-    }
-}
-
-/// Human-readable run phase for status replies, the words the UI shows:
-/// `Booting`, `Running`, `Waiting`, ...
-fn phase_label(phase: &Phase) -> String {
-    match phase {
-        Phase::Starting | Phase::Connecting => "Booting",
-        Phase::Ready | Phase::Working => "Running",
-        Phase::Waiting => "Waiting",
-        Phase::Stopping => "Stopping",
-        Phase::Stopped => "Stopped",
-        Phase::Failed => "Failed",
-    }
-    .to_string()
-}
-
-fn entry_view(data: &Conversation, entry: &Entry) -> EntryView {
-    let approval = entry.question.as_ref().is_some_and(|question| {
-        question
-            .native
-            .as_ref()
-            .is_some_and(|native| native.approval)
-    });
-    EntryView {
-        id: entry.id.clone(),
-        kind: if approval {
-            "reply".into()
-        } else {
-            entry.kind.clone()
-        },
-        body: if approval {
-            format!(
-                "{}\n\nOpen Mobile Chat to approve or deny this request.",
-                entry.body
-            )
-        } else {
-            entry.body.clone()
-        },
-        role: entry.role.clone(),
-        agent_name: data.agent.name.clone(),
-        question: entry
-            .question
-            .as_ref()
-            .filter(|_| !approval)
-            .map(|question| QuestionView {
-                options: question.options.clone(),
-                status: question_status(&question.status),
-            }),
-    }
-}
-
-fn question_status(status: &ModelQuestionStatus) -> QuestionStatus {
-    match status {
-        ModelQuestionStatus::Pending => QuestionStatus::Pending,
-        ModelQuestionStatus::Answered => QuestionStatus::Answered,
-        // A stopped run deactivates its pending questions; the bridge has no
-        // Inactive, and Cancelled is the honest "will never be answered".
-        ModelQuestionStatus::Cancelled | ModelQuestionStatus::Inactive => QuestionStatus::Cancelled,
-    }
-}
 
 /// The `whatsapp_status` payload, keyed exactly as the design's response
 /// table: `{state, jid, push_name, qr_svg, qr_raw, qr_deep_link,
@@ -490,6 +336,17 @@ impl Inner {
     }
 }
 
+fn bridge_config(config: &crate::config::Whatsapp) -> BridgeConfig {
+    BridgeConfig {
+        log_max_bytes: config.log_max_bytes,
+        log_keep: config.log_keep,
+        media_max_bytes: config.media_max_bytes,
+        media: config.media.clone(),
+        reply_progress: config.reply_progress,
+        command_max_age_secs: config.command_max_age_secs,
+    }
+}
+
 /// Construct the bridge next to `AppState` and spawn its tasks. Returns
 /// `Ok(None)` only when the feature is compiled out (the caller cfg-gates this
 /// whole module, so this always returns `Some`); a disabled or locked bridge
@@ -497,14 +354,7 @@ impl Inner {
 pub(crate) async fn start(state: Arc<AppState>) -> Result<Option<Arc<Whatsapp>>> {
     let config = &state.config.whatsapp;
     let root = config.resolved_root();
-    let bridge_config = BridgeConfig {
-        log_max_bytes: config.log_max_bytes,
-        log_keep: config.log_keep,
-        media_max_bytes: config.media_max_bytes,
-        media: config.media.clone(),
-        reply_progress: config.reply_progress,
-        command_max_age_secs: config.command_max_age_secs,
-    };
+    let bridge_config = bridge_config(config);
     let bridge = Bridge::new(config.enabled, bridge_config.clone(), &root)?;
     let (status_tx, _) = watch::channel(Value::Null);
     let inner = match bridge.state() {
@@ -632,8 +482,28 @@ fn serve_watch(whatsapp: &Whatsapp, inner: &Inner) {
 fn serve_watch(_whatsapp: &Whatsapp, _inner: &Inner) {}
 
 impl Whatsapp {
+    /// Stands in for a bridge that could not start, to show why.
+    pub(crate) fn failed(state: &AppState, error: &anyhow::Error) -> Result<Arc<Self>> {
+        let config = &state.config.whatsapp;
+        // A disabled bridge touches nothing under its root.
+        let bridge = Bridge::new(false, bridge_config(config), &config.resolved_root())?;
+        let detail = format!("{error:#}");
+        let status = status_payload(&State::Error { detail }, None);
+        Ok(Arc::new(Whatsapp {
+            status: watch::Sender::new(status),
+            bridge,
+            inner: None,
+        }))
+    }
+
     fn inner(&self) -> Result<&Inner> {
-        self.inner.as_ref().context("WhatsApp is disabled.")
+        self.inner.as_ref().with_context(|| {
+            if self.status.borrow()["state"] == "error" {
+                "WhatsApp could not start."
+            } else {
+                "WhatsApp is disabled."
+            }
+        })
     }
 
     /// The current status payload, for `whatsapp_status` and control-socket
@@ -1005,239 +875,14 @@ impl Whatsapp {
     }
 }
 
-/// Test support: build a loaded tenant with one created conversation.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::Cs;
-    use crate::helper::{Operation, Request};
-    use crate::model::digest;
-    use crate::{BrowserContext, owner_key};
-    use std::collections::HashMap;
+    use crate::BrowserContext;
+    use crate::host::testing::*;
     use std::sync::Mutex;
     use whatsapp_bridge::client::Inbound;
     use whatsapp_bridge::pairing::{LinkedAccount, Pairing};
-
-    struct Fixture {
-        _dir: tempfile::TempDir,
-        state: Arc<AppState>,
-        tenant: Arc<Tenant>,
-        chat: Arc<crate::session::Chat>,
-        owner: String,
-    }
-
-    async fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            token: "token".into(),
-            config: toml::from_str(
-                "[agent.claude]\ntransport = 'terminal'\n[agent.codex]\ntransport = 'terminal'\n",
-            )
-            .unwrap(),
-            cs: Arc::new(Cs::for_test(dir.path().join("cs"))),
-            store: crate::store::Store::new(dir.path().join("data")).unwrap(),
-            address: "127.0.0.1:1234".parse().unwrap(),
-            executable: PathBuf::from("/helper"),
-            tenants: Mutex::new(HashMap::new()),
-            whatsapp: std::sync::OnceLock::new(),
-        });
-        let tenant = state
-            .tenant("scope".into(), Some("workspace".into()))
-            .await
-            .unwrap();
-        let chat = tenant
-            .create(
-                "conversation".into(),
-                "create".into(),
-                "codex".into(),
-                "Fix the build".into(),
-                None,
-                BrowserContext {
-                    window_id: Some("window".into()),
-                    tab_id: None,
-                    pane_id: None,
-                },
-            )
-            .await
-            .unwrap();
-        let owner = owner_key("scope", Some("workspace"));
-        assert_eq!(owner, tenant.runtime.owner);
-        Fixture {
-            _dir: dir,
-            state,
-            tenant,
-            chat,
-            owner,
-        }
-    }
-
-    fn send_request(id: &str, body: &str) -> SendRequest {
-        SendRequest {
-            id: id.to_string(),
-            fingerprint: digest(body.as_bytes()),
-            body: body.to_string(),
-            question: None,
-            cancel: false,
-        }
-    }
-
-    async fn ask_question(chat: &Arc<crate::session::Chat>) {
-        let token = chat.data().run.token;
-        chat.agent(
-            token.clone(),
-            Request {
-                id: "ready".into(),
-                action: Operation::Ready,
-            },
-        )
-        .await
-        .unwrap();
-        let message = chat.data().entries[0].id.clone();
-        chat.agent(
-            token.clone(),
-            Request {
-                id: "read".into(),
-                action: Operation::Read {
-                    message: message.clone(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-        chat.agent(
-            token,
-            Request {
-                id: "ask".into(),
-                action: Operation::Ask {
-                    to: message,
-                    body: "Where should we run this?".into(),
-                    options: vec!["Local".into(), "Remote".into()],
-                },
-            },
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn resolve_reports_title_phase_queue_and_pending_counts() {
-        let fixture = fixture().await;
-        let Resolved::Found(view) = fixture.state.resolve(&fixture.owner, "conversation").await
-        else {
-            panic!("a loaded conversation must resolve");
-        };
-        assert_eq!(view.title, "Fix the build");
-        assert_eq!(view.phase, "Booting", "a fresh run is starting");
-        assert_eq!(view.queue_depth, 1, "the opening user entry is unread");
-        assert_eq!(view.pending_questions, 0);
-        assert_eq!(view.entries.len(), 1);
-        assert_eq!(view.entries[0].role, "user");
-        assert_eq!(view.entries[0].kind, "message");
-        assert_eq!(view.entries[0].agent_name, "codex");
-
-        ask_question(&fixture.chat).await;
-        let Resolved::Found(view) = fixture.state.resolve(&fixture.owner, "conversation").await
-        else {
-            panic!("a waiting conversation must resolve");
-        };
-        assert_eq!(view.phase, "Waiting");
-        assert_eq!(view.queue_depth, 0, "the user entry was read");
-        assert_eq!(view.pending_questions, 1);
-        let question = view
-            .entries
-            .iter()
-            .find(|entry| entry.kind == "question")
-            .expect("a question entry");
-        assert_eq!(question.agent_name, "codex");
-        let question = question.question.as_ref().expect("the question payload");
-        assert_eq!(question.options, ["Local", "Remote"]);
-        assert_eq!(question.status, QuestionStatus::Pending);
-    }
-
-    #[tokio::test]
-    async fn resolve_distinguishes_not_loaded_missing_and_stopped() {
-        let fixture = fixture().await;
-        assert_eq!(
-            fixture.state.resolve("never-loaded", "conversation").await,
-            Resolved::NotLoaded
-        );
-        assert_eq!(
-            fixture.state.resolve(&fixture.owner, "unknown").await,
-            Resolved::Missing
-        );
-        fixture
-            .chat
-            .stop("stop-1".into(), "stop".into())
-            .await
-            .expect_err("the fake cs cannot confirm the close");
-        assert_eq!(
-            fixture.state.resolve(&fixture.owner, "conversation").await,
-            Resolved::Stopped
-        );
-    }
-
-    #[tokio::test]
-    async fn send_records_entries_and_dedupes_idempotency_pairs() {
-        let fixture = fixture().await;
-        let entries = || fixture.chat.data().entries.len();
-        let before = entries();
-
-        let send = send_request("wa-1", "fix it");
-        fixture
-            .state
-            .send(&fixture.owner, "conversation", send.clone())
-            .await
-            .unwrap();
-        assert_eq!(entries(), before + 1);
-
-        // The same (id, fingerprint) pair is a silent retry: the recorded
-        // receipt returns and no new entry appears.
-        fixture
-            .state
-            .send(&fixture.owner, "conversation", send.clone())
-            .await
-            .unwrap();
-        assert_eq!(entries(), before + 1);
-
-        // The same id with different content is rejected.
-        let mismatched = SendRequest {
-            fingerprint: digest(b"other"),
-            ..send.clone()
-        };
-        fixture
-            .state
-            .send(&fixture.owner, "conversation", mismatched)
-            .await
-            .expect_err("a reused id with new content must fail");
-        assert_eq!(entries(), before + 1);
-    }
-
-    #[tokio::test]
-    async fn send_to_a_never_loaded_tenant_is_a_no_agent_error() {
-        let fixture = fixture().await;
-        let error = fixture
-            .state
-            .send("never-loaded", "conversation", send_request("wa-1", "hi"))
-            .await
-            .expect_err("a missing tenant must not be created");
-        assert_eq!(format!("{error:#}"), REPLY_NO_AGENT);
-    }
-
-    #[tokio::test]
-    async fn subscribe_fires_on_tenant_updates() {
-        let fixture = fixture().await;
-        assert!(fixture.state.subscribe("never-loaded").await.is_none());
-        let mut updates = fixture
-            .state
-            .subscribe(&fixture.owner)
-            .await
-            .expect("a loaded tenant has a channel");
-        fixture.tenant.updates.send(()).unwrap();
-        updates
-            .recv()
-            .await
-            .expect("the subscription observes the tenant update");
-    }
 
     #[tokio::test]
     async fn disabled_status_is_available_before_the_first_browser_subscribes() {
@@ -1246,6 +891,28 @@ mod tests {
         let expected = status_payload(&State::Disabled, None);
         assert_eq!(whatsapp.status(), expected);
         assert_eq!(*whatsapp.subscribe().borrow(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_cannot_start_shows_why_and_nothing_else_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("wa");
+        std::fs::write(&root, "not a directory").unwrap();
+        let mut fixture = fixture().await;
+        let state = Arc::get_mut(&mut fixture.state).unwrap();
+        state.config.whatsapp.enabled = true;
+        state.config.whatsapp.root = Some(root);
+        crate::start_bridges(&fixture.state).await;
+        let whatsapp = fixture.state.whatsapp.get().unwrap();
+        assert_eq!(whatsapp.status()["state"], "error");
+        assert!(whatsapp.status()["error"].is_string());
+        let error = whatsapp.pair().await.unwrap_err().to_string();
+        assert_eq!(error, "WhatsApp could not start.");
+        #[cfg(feature = "telegram")]
+        assert_eq!(
+            fixture.state.telegram.get().unwrap().status()["state"],
+            "disabled"
+        );
     }
 
     #[test]
@@ -1332,18 +999,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inactive_questions_map_to_cancelled() {
-        assert_eq!(
-            question_status(&ModelQuestionStatus::Inactive),
-            QuestionStatus::Cancelled
-        );
-        assert_eq!(
-            question_status(&ModelQuestionStatus::Answered),
-            QuestionStatus::Answered
-        );
-    }
-
     /// A `Whatsapp` with a live settings store but no connection machinery,
     /// for `set_chat`/`set_allow` tests. The store starts without a
     /// `settings.json`, like a fresh install.
@@ -1416,6 +1071,7 @@ mod tests {
         let fixture = fixture().await;
         let (whatsapp, _root) = whatsapp_only().await;
         let activity = whatsapp.inner().unwrap().watching.activity.clone();
+        assert!(fixture.state.whatsapp.set(whatsapp.clone()).is_ok());
         let mut context = crate::BrowserContext::default();
         let mut active = None;
         let mut feed: crate::WatchFeed = None;
@@ -1427,10 +1083,10 @@ mod tests {
         assert!(feed.is_none(), "nothing is delivered until asked for");
 
         let overview = crate::handle_client(
+            &fixture.state,
             &fixture.tenant,
             &mut context,
             &mut active,
-            Some(&*whatsapp),
             &mut feed,
             request(crate::ClientAction::WhatsappWatch { subscribe: true }),
         )
@@ -1443,10 +1099,10 @@ mod tests {
         assert_eq!(event.seq, 2);
 
         let backfill = crate::handle_client(
+            &fixture.state,
             &fixture.tenant,
             &mut context,
             &mut active,
-            Some(&*whatsapp),
             &mut feed,
             request(crate::ClientAction::WhatsappWatchBackfill {
                 after: 1,
@@ -1462,10 +1118,10 @@ mod tests {
         assert_eq!(backfill["gap"], false);
 
         crate::handle_client(
+            &fixture.state,
             &fixture.tenant,
             &mut context,
             &mut active,
-            Some(&*whatsapp),
             &mut feed,
             request(crate::ClientAction::WhatsappWatch { subscribe: false }),
         )
@@ -2232,14 +1888,15 @@ mod tests {
             r#"{"id":"request-1","op":"whatsapp_trust_sender","lid":"12345678901234:7@lid","number":"+447700900123"}"#,
         )
         .unwrap();
+        assert!(fixture.state.whatsapp.set(whatsapp.clone()).is_ok());
         let mut context = crate::BrowserContext::default();
         let mut active = None;
         let mut feed: crate::WatchFeed = None;
         let result = crate::handle_client(
+            &fixture.state,
             &fixture.tenant,
             &mut context,
             &mut active,
-            Some(&*whatsapp),
             &mut feed,
             request,
         )
@@ -2290,14 +1947,15 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let request: crate::ClientRequest =
             serde_json::from_str(r#"{"id":"request-1","op":"whatsapp_allowlist"}"#).unwrap();
+        assert!(fixture.state.whatsapp.set(whatsapp.clone()).is_ok());
         let mut context = crate::BrowserContext::default();
         let mut active = None;
         let mut feed: crate::WatchFeed = None;
         let result = crate::handle_client(
+            &fixture.state,
             &fixture.tenant,
             &mut context,
             &mut active,
-            Some(&*whatsapp),
             &mut feed,
             request,
         )

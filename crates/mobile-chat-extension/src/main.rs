@@ -1,13 +1,18 @@
 //! Mobile Chat's embedded UI, conversation service, and agent helper.
 
+mod child;
 mod config;
 mod control;
 mod helper;
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
+mod host;
 mod markdown;
 mod model;
 mod session;
 mod store;
 mod structured;
+#[cfg(feature = "telegram")]
+mod telegram;
 #[cfg(feature = "whatsapp")]
 mod whatsapp;
 #[cfg(feature = "whatsapp")]
@@ -85,6 +90,9 @@ struct AppState {
     /// here).
     #[cfg(feature = "whatsapp")]
     whatsapp: std::sync::OnceLock<Arc<whatsapp::Whatsapp>>,
+    /// The process-wide Telegram bridge, initialized the same way.
+    #[cfg(feature = "telegram")]
+    telegram: std::sync::OnceLock<Arc<telegram::Telegram>>,
 }
 
 struct Tenant {
@@ -313,12 +321,14 @@ async fn main() -> Result<()> {
         tenants: Mutex::new(HashMap::new()),
         #[cfg(feature = "whatsapp")]
         whatsapp: std::sync::OnceLock::new(),
+        #[cfg(feature = "telegram")]
+        telegram: std::sync::OnceLock::new(),
     });
-    #[cfg(feature = "whatsapp")]
-    if let Some(whats) = whatsapp::start(Arc::clone(&state)).await?
-        && state.whatsapp.set(whats).is_err()
-    {
-        bail!("The WhatsApp bridge initialized twice.");
+    #[cfg(any(feature = "telegram", feature = "whatsapp"))]
+    start_bridges(&state).await;
+    #[cfg(feature = "telegram")]
+    if let Some(telegram) = state.telegram.get() {
+        tokio::spawn(Arc::clone(telegram).stop_with_process());
     }
     let app = router(state);
     println!("CHAN_EXTENSION_V1={}", handshake(address, &token));
@@ -327,6 +337,27 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .await
         .context("serving Mobile Chat")
+}
+
+/// Start the bridges. One that cannot start is reported, in the log and to the
+/// panel, and never keeps the other or the extension from starting.
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
+async fn start_bridges(state: &Arc<AppState>) {
+    #[cfg(feature = "whatsapp")]
+    {
+        let started = match whatsapp::start(Arc::clone(state)).await {
+            Err(error) => {
+                eprintln!("mobile-chat: whatsapp could not start: {error:#}");
+                whatsapp::Whatsapp::failed(state, &error).map(Some)
+            }
+            started => started,
+        };
+        if let Ok(Some(whatsapp)) = started {
+            let _ = state.whatsapp.set(whatsapp);
+        }
+    }
+    #[cfg(feature = "telegram")]
+    let _ = state.telegram.set(telegram::Telegram::start(state));
 }
 
 fn router(state: Arc<AppState>) -> Router {
@@ -407,19 +438,9 @@ async fn control_socket(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     tenant.activate();
-    #[cfg(feature = "whatsapp")]
-    let whatsapp = state.whatsapp.get().cloned();
     Ok(upgrade
         .max_message_size(MAX_FRAME)
-        .on_upgrade(move |socket| {
-            serve_control(
-                tenant,
-                persistent,
-                #[cfg(feature = "whatsapp")]
-                whatsapp,
-                socket,
-            )
-        }))
+        .on_upgrade(move |socket| serve_control(state, tenant, persistent, socket)))
 }
 
 #[derive(Clone, Default)]
@@ -547,6 +568,40 @@ enum ClientAction {
         #[serde(default)]
         system: bool,
     },
+    #[cfg(feature = "telegram")]
+    TelegramStatus,
+    /// Make an enrollment link. Only this request's result carries it.
+    #[cfg(feature = "telegram")]
+    TelegramEnroll,
+    #[cfg(feature = "telegram")]
+    TelegramCancelEnroll,
+    #[cfg(feature = "telegram")]
+    TelegramUsers,
+    #[cfg(feature = "telegram")]
+    TelegramRemoveUser {
+        user_id: i64,
+    },
+    #[cfg(feature = "telegram")]
+    TelegramChats,
+    #[cfg(feature = "telegram")]
+    TelegramSetChat {
+        chat_id: i64,
+        enabled: bool,
+    },
+    #[cfg(feature = "telegram")]
+    TelegramBind {
+        chat_id: i64,
+        conversation_id: String,
+    },
+    #[cfg(feature = "telegram")]
+    TelegramUnbind {
+        chat_id: i64,
+    },
+    /// Accept that the bot changed to the one with this id.
+    #[cfg(feature = "telegram")]
+    TelegramAcknowledgeBot {
+        bot_id: i64,
+    },
 }
 
 /// A control socket's Activity feed, present only while its view is open.
@@ -554,10 +609,10 @@ enum ClientAction {
 type WatchFeed = Option<broadcast::Receiver<Arc<whatsapp_bridge::activity::Event>>>;
 
 async fn handle_client(
+    #[cfg(any(feature = "telegram", feature = "whatsapp"))] state: &AppState,
     tenant: &Arc<Tenant>,
     context: &mut BrowserContext,
     active: &mut Option<String>,
-    #[cfg(feature = "whatsapp")] whatsapp: Option<&whatsapp::Whatsapp>,
     #[cfg(feature = "whatsapp")] watch_feed: &mut WatchFeed,
     request: ClientRequest,
 ) -> Result<Value> {
@@ -566,6 +621,10 @@ async fn handle_client(
         bail!("Invalid request identity.");
     }
     let fingerprint = digest(&serde_json::to_vec(&request.action)?);
+    #[cfg(feature = "whatsapp")]
+    let whatsapp = state.whatsapp.get();
+    #[cfg(feature = "telegram")]
+    let telegram = || state.telegram.get().context("Telegram is disabled.");
     match request.action {
         ClientAction::Hello {
             window_id,
@@ -778,21 +837,54 @@ async fn handle_client(
             chat.as_deref(),
             system,
         ),
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramStatus => Ok(telegram()?.status()),
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramEnroll => telegram()?.enroll().await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramCancelEnroll => telegram()?.cancel_enroll().await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramUsers => telegram()?.users().await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramRemoveUser { user_id } => telegram()?.remove_user(user_id).await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramChats => telegram()?.chats(tenant).await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramSetChat { chat_id, enabled } => {
+            telegram()?.set_chat(chat_id, enabled).await
+        }
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramBind {
+            chat_id,
+            conversation_id,
+        } => telegram()?.bind(tenant, chat_id, &conversation_id).await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramUnbind { chat_id } => telegram()?.unbind(chat_id).await,
+        #[cfg(feature = "telegram")]
+        ClientAction::TelegramAcknowledgeBot { bot_id } => {
+            telegram()?.acknowledge_bot(bot_id).await
+        }
     }
 }
 
 async fn serve_control(
+    #[cfg_attr(
+        not(any(feature = "telegram", feature = "whatsapp")),
+        expect(unused_variables)
+    )]
+    state: Arc<AppState>,
     tenant: Arc<Tenant>,
     persistent: bool,
-    #[cfg(feature = "whatsapp")] whatsapp: Option<Arc<whatsapp::Whatsapp>>,
     socket: WebSocket,
 ) {
     let (mut sink, mut stream) = socket.split();
     let mut updates = tenant.updates.subscribe();
+    #[cfg(feature = "whatsapp")]
+    let whatsapp = state.whatsapp.get();
     // The process-wide WhatsApp status, pushed to every control socket. When
     // the bridge never initialized, a forgotten sender keeps the arm silent.
     #[cfg(feature = "whatsapp")]
-    let mut wa_updates = match &whatsapp {
+    let mut wa_updates = match whatsapp {
         Some(whats) => whats.subscribe(),
         None => {
             let (tx, rx) = tokio::sync::watch::channel(Value::Null);
@@ -802,6 +894,8 @@ async fn serve_control(
     };
     #[cfg(feature = "whatsapp")]
     let mut watch_feed: WatchFeed = None;
+    #[cfg(feature = "telegram")]
+    let mut telegram_feed = state.telegram.get().map(telegram::Telegram::feed);
     let mut context = BrowserContext::default();
     let mut active = None;
     if send_json(&mut sink, tenant.snapshot(None, persistent))
@@ -811,8 +905,14 @@ async fn serve_control(
         return;
     }
     #[cfg(feature = "whatsapp")]
-    if let Some(whats) = &whatsapp
+    if let Some(whats) = whatsapp
         && send_json(&mut sink, whats.status()).await.is_err()
+    {
+        return;
+    }
+    #[cfg(feature = "telegram")]
+    if let Some(feed) = &mut telegram_feed
+        && send_json(&mut sink, feed.current()).await.is_err()
     {
         return;
     }
@@ -880,6 +980,15 @@ async fn serve_control(
                 #[cfg(not(feature = "whatsapp"))]
                 let _ = watched;
             }
+            frame = async {
+                #[cfg(feature = "telegram")]
+                if let Some(feed) = &mut telegram_feed {
+                    return feed.next().await;
+                }
+                std::future::pending::<Value>().await
+            } => {
+                if send_json(&mut sink, frame).await.is_err() { return; }
+            }
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { return };
                 let Message::Text(text) = message else { continue };
@@ -887,11 +996,11 @@ async fn serve_control(
                     Ok(request) => {
                         let id = request.id.clone();
                         match handle_client(
+                            #[cfg(any(feature = "telegram", feature = "whatsapp"))]
+                            &state,
                             &tenant,
                             &mut context,
                             &mut active,
-                            #[cfg(feature = "whatsapp")]
-                            whatsapp.as_deref(),
                             #[cfg(feature = "whatsapp")]
                             &mut watch_feed,
                             request,
@@ -985,6 +1094,8 @@ mod tests {
             tenants: Mutex::new(HashMap::new()),
             #[cfg(feature = "whatsapp")]
             whatsapp: std::sync::OnceLock::new(),
+            #[cfg(feature = "telegram")]
+            telegram: std::sync::OnceLock::new(),
         });
         let router = router(Arc::clone(&state));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

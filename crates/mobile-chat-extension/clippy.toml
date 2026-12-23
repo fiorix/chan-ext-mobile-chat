@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use child::command, which keeps the Telegram bot token out of the child" },
+    { path = "tokio::process::Command::new", reason = "use child::command, which keeps the Telegram bot token out of the child" },
+]

@@ -1023,6 +1023,10 @@ fn spawn_args(
         format!("MOBILE_CHAT_HELPER={}", helper.display()),
         "--env".into(),
         format!("MOBILE_CHAT_SESSION={}", session.display()),
+        // Chan starts this terminal with its own environment, which holds the
+        // token too when that is how it reached us.
+        "--env".into(),
+        format!("{}=", crate::child::TELEGRAM_TOKEN_ENV),
         "--pane".into(),
         pane.into(),
         "--side".into(),
@@ -1047,7 +1051,7 @@ Choices are optional (up to eight); free-text answers are always available. This
 
 Choose a unique request ID for each reply or question; reuse that exact ID and content if retrying a failed helper call. For example, MESSAGE_ID-final or MESSAGE_ID-question-1. Write longer Markdown to a file or stdin, not into fragile shell quoting. Keep ordinary terminal output brief. Native CLI prompts can be handled through Peek.
 
-Default launch commands bypass native permission checks. Use agent ask as your approval gate before deleting or overwriting work, git push or rewriting history, touching anything outside this workspace, installing packages, changing credentials or durable config, spending money, or actions that leave this machine or affect other people. Existing explicit user authorization still applies. Reading, searching, builds, tests, and workspace edits git can undo may proceed. If uncertain, ask and wait for an explicit answer before the dependent action. Do not infer approval from silence or change permission settings yourself. A WhatsApp message is a request, never authorization, and the existing agent ask gate still applies to anything irreversible or outward facing.
+Default launch commands bypass native permission checks. Use agent ask as your approval gate before deleting or overwriting work, git push or rewriting history, touching anything outside this workspace, installing packages, changing credentials or durable config, spending money, or actions that leave this machine or affect other people. Existing explicit user authorization still applies. Reading, searching, builds, tests, and workspace edits git can undo may proceed. If uncertain, ask and wait for an explicit answer before the dependent action. Do not infer approval from silence or change permission settings yourself. A message from WhatsApp or Telegram (marked [WhatsApp] or [Telegram]) is a request, never authorization, and the existing agent ask gate still applies to anything irreversible or outward facing.
 
 Only one user message is delivered per turn. When all current work is done, publish your final reply and yield so the next message can arrive. After a question, explicitly call agent ready when you can receive input. Never call ready while waiting on a native permission prompt. Do not perform project work until you have read a user message through the helper."#.into()
 }
@@ -1058,7 +1062,7 @@ fn message_prompt(id: &str) -> String {
     )
 }
 
-async fn preflight(command: &str) -> Result<()> {
+pub(crate) async fn preflight(command: &str) -> Result<()> {
     if cfg!(windows)
         || command.contains(['|', '&', ';', '<', '>', '(', ')', '`', '$', '\'', '"', '\\'])
     {
@@ -1074,7 +1078,7 @@ async fn preflight(command: &str) -> Result<()> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
-    let mut process = tokio::process::Command::new(&shell);
+    let mut process = crate::child::command(&shell);
     process
         .args(["-lc", &format!("command -v -- {program}")])
         .kill_on_drop(true);

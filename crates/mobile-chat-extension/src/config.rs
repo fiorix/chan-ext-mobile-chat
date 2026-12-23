@@ -49,6 +49,11 @@ pub struct Config {
     #[cfg(feature = "whatsapp")]
     #[serde(default)]
     pub whatsapp: Whatsapp,
+
+    /// The Telegram bridge, under the same rules.
+    #[cfg(feature = "telegram")]
+    #[serde(default)]
+    pub telegram: Telegram,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -159,6 +164,49 @@ pub struct Whatsapp {
     pub watch_events_per_chat: usize,
 }
 
+/// Telegram bridge configuration, the `[telegram]` section of
+/// `mobile-chat.toml`, read once at startup. The bot token has no key here:
+/// this file is easily shared or committed, and the bridge refuses a token
+/// file that other users can read.
+#[cfg(feature = "telegram")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telegram {
+    /// Whether the bridge starts at all. When false it creates no directory
+    /// and connects to nothing.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Data root override. `None` means `<chan-home>/mobile-chat/telegram`.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
+    /// Rotate a chat log when appending would take it past this size.
+    #[serde(default = "default_log_max_bytes")]
+    pub log_max_bytes: u64,
+    /// Rotated logs retained per chat; older ones drop off the end.
+    #[serde(default = "default_log_keep")]
+    pub log_keep: u32,
+    /// Forward agent progress updates to Telegram, not just replies.
+    #[serde(default = "default_reply_progress")]
+    pub reply_progress: bool,
+    /// Refuse a message older than this many seconds, so a queue delivered on
+    /// reconnect does not run. Must be at least 1.
+    #[serde(default = "default_command_max_age_secs")]
+    pub command_max_age_secs: u64,
+    /// Never holds anything: a `token` key is an error that says where the
+    /// token goes instead.
+    #[serde(default, rename = "token", deserialize_with = "refuse_token")]
+    _token: (),
+}
+
+#[cfg(feature = "telegram")]
+fn refuse_token<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "the Telegram bot token does not go in this file; put it in the file `token` \
+         under the bridge root, by default <chan-home>/mobile-chat/telegram/token, \
+         with mode 0600",
+    ))
+}
+
 fn default_agents() -> Vec<String> {
     DEFAULT_AGENTS
         .iter()
@@ -194,12 +242,12 @@ fn default_boot_timeout_secs() -> u64 {
     45
 }
 
-#[cfg(feature = "whatsapp")]
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
 fn default_log_max_bytes() -> u64 {
     1024 * 1024
 }
 
-#[cfg(feature = "whatsapp")]
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
 fn default_log_keep() -> u32 {
     10
 }
@@ -217,12 +265,12 @@ fn default_media() -> Vec<String> {
         .collect()
 }
 
-#[cfg(feature = "whatsapp")]
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
 fn default_reply_progress() -> bool {
     true
 }
 
-#[cfg(feature = "whatsapp")]
+#[cfg(any(feature = "telegram", feature = "whatsapp"))]
 fn default_command_max_age_secs() -> u64 {
     300
 }
@@ -259,6 +307,31 @@ impl Default for Whatsapp {
         }
     }
 }
+
+#[cfg(feature = "telegram")]
+impl Telegram {
+    pub fn resolved_root(&self) -> PathBuf {
+        self.root
+            .clone()
+            .unwrap_or_else(|| chan_home().join("mobile-chat/telegram"))
+    }
+}
+
+#[cfg(feature = "telegram")]
+impl Default for Telegram {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            root: None,
+            log_max_bytes: default_log_max_bytes(),
+            log_keep: default_log_keep(),
+            reply_progress: default_reply_progress(),
+            command_max_age_secs: default_command_max_age_secs(),
+            _token: (),
+        }
+    }
+}
+
 fn default_poll_interval_secs() -> u64 {
     5
 }
@@ -285,6 +358,8 @@ impl Default for Config {
             health: Health::default(),
             #[cfg(feature = "whatsapp")]
             whatsapp: Whatsapp::default(),
+            #[cfg(feature = "telegram")]
+            telegram: Telegram::default(),
         }
     }
 }
@@ -309,7 +384,9 @@ impl Config {
             );
         }
         let text = std::fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&text)?;
+        let config: Self = toml::from_str(&text).map_err(|error| {
+            anyhow::anyhow!("in {}: {}", path.display(), describe(&error, &text))
+        })?;
         // Resolve eagerly so a bad roster is a startup error with a path in it,
         // not a mystery at the moment someone taps Start.
         config
@@ -319,6 +396,13 @@ impl Config {
         if config.whatsapp.command_max_age_secs == 0 {
             anyhow::bail!(
                 "in {}: whatsapp.command_max_age_secs must be at least 1",
+                path.display()
+            );
+        }
+        #[cfg(feature = "telegram")]
+        if config.telegram.command_max_age_secs == 0 {
+            anyhow::bail!(
+                "in {}: telegram.command_max_age_secs must be at least 1",
                 path.display()
             );
         }
@@ -418,6 +502,36 @@ impl Config {
     pub fn roster(&self) -> Vec<Agent> {
         self.try_roster().unwrap_or_default()
     }
+}
+
+/// A parse error by position, without the values involved. The error's own text
+/// prints the offending line, and this one ends up in Chan's log: a bot token
+/// put in the file by mistake must not follow it there.
+fn describe(error: &toml::de::Error, text: &str) -> String {
+    // Serde quotes the string it did not expect. Names of keys and choices are
+    // in backticks and stay.
+    let mut message = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in error.message().chars() {
+        if !quoted {
+            message.push(c);
+            quoted = c == '"';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            message.push_str("...\"");
+            quoted = false;
+        }
+    }
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return message;
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    format!("line {line}, column {column}: {message}")
 }
 
 /// Default config path: `$CHAN_HOME/mobile-chat.toml`, else
@@ -700,5 +814,88 @@ mod tests {
              pair_code = \"1234\"\n",
         );
         assert!(Config::load(&path).is_err());
+    }
+
+    #[cfg(feature = "telegram")]
+    #[test]
+    fn telegram_defaults_match_the_bridge_and_keys_parse() {
+        let telegram = Config::default().telegram;
+        let bridge = telegram_bridge::BotConfig::default();
+        assert!(!telegram.enabled);
+        assert_eq!(telegram.root, None);
+        assert_eq!(telegram.log_max_bytes, bridge.log_max_bytes);
+        assert_eq!(telegram.log_keep, bridge.log_keep);
+        assert_eq!(telegram.reply_progress, bridge.reply_progress);
+        assert_eq!(telegram.command_max_age_secs, bridge.command_max_age_secs);
+
+        let (_dir, path) = write(
+            "[telegram]\n\
+             enabled = true\n\
+             root = \"/tmp/tg\"\n\
+             log_max_bytes = 2048\n\
+             log_keep = 3\n\
+             reply_progress = false\n\
+             command_max_age_secs = 60\n",
+        );
+        let telegram = Config::load(&path).unwrap().telegram;
+        assert!(telegram.enabled && !telegram.reply_progress);
+        assert_eq!(telegram.resolved_root(), PathBuf::from("/tmp/tg"));
+        assert_eq!(telegram.log_max_bytes, 2048);
+        assert_eq!(telegram.log_keep, 3);
+        assert_eq!(telegram.command_max_age_secs, 60);
+    }
+
+    #[cfg(feature = "telegram")]
+    #[test]
+    fn unusable_telegram_settings_are_refused() {
+        for (body, named) in [
+            ("command_max_age_secs = 0", "telegram.command_max_age_secs"),
+            ("api_base_url = \"http://127.0.0.1\"", "api_base_url"),
+            ("base_url = \"http://127.0.0.1\"", "base_url"),
+        ] {
+            let (_dir, path) = write(&format!("[telegram]\n{body}\n"));
+            let error = format!("{:#}", Config::load(&path).unwrap_err());
+            assert!(error.contains(named), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_error_never_quotes_a_token() {
+        for body in [
+            "[telegram]\ntoken = \"123456:SECRET-part\"\n",
+            "[telegram]\ntoken = 123456:SECRET-part\n",
+            "[telegram]\ntoken = \"123456:SECRET-part\n",
+            "[telegram]\ntoken = [\"123456:SECRET-part\"]\n",
+            "[telegram]\nbot_token = \"123456:SECRET-part\"\n",
+            "[telegram]\nenabled = \"123456:SECRET\\\"-part\"\n",
+            "telegram = \"123456:SECRET-part\"\n",
+            "token = \"123456:SECRET-part\"\n",
+            "agents = \"123456:SECRET-part\"\n",
+        ] {
+            let (_dir, path) = write(body);
+            let error = Config::load(&path).unwrap_err();
+            for shown in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(!shown.contains("SECRET"), "{shown}");
+                assert!(!shown.contains("-part"), "{shown}");
+                assert!(shown.contains("line "), "{shown}");
+            }
+        }
+    }
+
+    #[cfg(feature = "telegram")]
+    #[test]
+    fn a_token_in_the_config_is_told_where_it_belongs() {
+        let (_dir, path) = write("[telegram]\nenabled = true\ntoken = \"1:x\"\n");
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.contains("line 3"), "{error}");
+        assert!(error.contains("mobile-chat/telegram/token"), "{error}");
+    }
+
+    #[test]
+    fn a_parse_error_still_names_the_key_and_place() {
+        let (_dir, path) = write("[health]\npoll_interval_secs = \"often\"\n");
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.contains("line 2, column 22"), "{error}");
+        assert!(error.contains("invalid type: string \"...\""), "{error}");
     }
 }

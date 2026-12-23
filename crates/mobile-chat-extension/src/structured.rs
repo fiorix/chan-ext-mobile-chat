@@ -18,8 +18,8 @@ pub(crate) enum Command {
     Stop(oneshot::Sender<()>),
 }
 
-struct Process {
-    child: tokio::process::Child,
+pub(crate) struct Process {
+    pub(crate) child: tokio::process::Child,
     #[cfg(unix)]
     group: Option<rustix::process::Pid>,
 }
@@ -74,7 +74,7 @@ fn bridge_path(runtime: &Runtime) -> PathBuf {
         })
 }
 
-fn spawn(runtime: &Runtime, cwd: &std::path::Path) -> Result<Process> {
+pub(crate) fn spawn(runtime: &Runtime, cwd: &std::path::Path) -> Result<Process> {
     let path = bridge_path(runtime);
     if !path.is_file() {
         bail!(
@@ -82,7 +82,7 @@ fn spawn(runtime: &Runtime, cwd: &std::path::Path) -> Result<Process> {
             path.display()
         );
     }
-    let mut command = tokio::process::Command::new(
+    let mut command = crate::child::command(
         std::env::var_os("MOBILE_CHAT_NODE").unwrap_or_else(|| "node".into()),
     );
     command

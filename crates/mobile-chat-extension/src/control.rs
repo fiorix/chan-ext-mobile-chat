@@ -147,7 +147,7 @@ impl Cs {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = tokio::process::Command::new(&self.binary);
+        let mut command = crate::child::command(&self.binary);
         command
             .args(args)
             .env("CHAN_CONTROL_SOCKET", socket)

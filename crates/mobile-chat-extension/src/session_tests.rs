@@ -627,8 +627,25 @@ fn launch_uses_the_real_agent_command_and_independent_environment() {
     );
     assert!(args.contains(&"CHAN_AGENT=claude".to_string()));
     assert!(args.contains(&"MOBILE_CHAT_HELPER=/helper with spaces".to_string()));
+    let token = args
+        .iter()
+        .position(|arg| arg == "MOBILE_CHAT_TELEGRAM_TOKEN=")
+        .expect("an inherited bot token is emptied");
+    assert_eq!(args[token - 1], "--env");
     assert!(brief().len() < 4096);
     assert!(message_prompt(&new_id()).len() < 4096);
+}
+
+#[test]
+fn the_brief_denies_authority_to_every_bridge() {
+    let brief = brief();
+    let sentence = brief
+        .split_inclusive(". ")
+        .find(|sentence| sentence.contains("never authorization"))
+        .unwrap();
+    for bridge in ["WhatsApp", "[WhatsApp]", "Telegram", "[Telegram]"] {
+        assert!(sentence.contains(bridge), "{bridge}: {sentence}");
+    }
 }
 
 #[tokio::test]
