@@ -323,13 +323,14 @@ fn append_url(out: &mut String, link: Option<(Rc<str>, usize)>) {
     }
 }
 
-/// Whether Telegram can open `url` from a message. Anything else, such as
-/// `javascript:` or a relative path, is shown as text.
+/// Whether `url` may become a link. Only web links do: `tg://` can trigger
+/// in-app actions and mentions, which agent output must not. Anything else is
+/// shown as text.
 fn is_linkable(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    ["http", "https", "tg"]
+    ["http", "https"]
         .iter()
         .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
         && !rest.is_empty()
@@ -806,7 +807,7 @@ mod tests {
     #[test]
     fn only_safe_schemes_become_links() {
         for (markdown, expected) in [
-            ("[a](tg://user?id=1)", "<a href=\"tg://user?id=1\">a</a>"),
+            ("[a](tg://user?id=1)", "a (tg://user?id=1)"),
             ("[a](HTTP://e.com)", "<a href=\"HTTP://e.com\">a</a>"),
             ("[a](javascript:alert)", "a (javascript:alert)"),
             ("[a](data:text/html,x)", "a (data:text/html,x)"),
