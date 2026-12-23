@@ -5,6 +5,7 @@
 //! what Telegram counts, the text after entity parsing, and a split cannot
 //! land inside a tag or entity or leave one open.
 
+use std::net::Ipv6Addr;
 use std::rc::Rc;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag as Md, TagEnd};
@@ -13,6 +14,22 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag as Md, TagEnd};
 /// "characters" without a unit; UTF-16 units, which it uses for entity
 /// offsets, never count less than code points, so they satisfy either reading.
 pub const MESSAGE_MAX_UTF16: usize = 4096;
+
+/// Telegram refuses a message whose text is longer than this before parsing,
+/// markup included.
+const HTML_MAX_BYTES: usize = 32 * 1024;
+
+/// The most one input may render to, link targets included and escaping not.
+/// It is about 128 full messages of ASCII, far past any reply worth reading
+/// in a chat; it exists because a small input can expand without bound.
+const OUTPUT_MAX_BYTES: usize = 512 * 1024;
+
+/// Ends output cut at [`OUTPUT_MAX_BYTES`].
+const TRUNCATED: &str = "[truncated: the text is too long]";
+
+/// Deeper list items are indented like this many levels. Without a cap, the
+/// indent alone makes output quadratic in the nesting depth.
+const INDENT_DEPTH_MAX: usize = 8;
 
 /// Room for `\n(n/total)` with four digits on each side.
 const MARKER_RESERVE: usize = 12;
@@ -40,13 +57,18 @@ pub struct Chunk {
 
 /// Render Markdown into messages of at most [`MESSAGE_MAX_UTF16`]. More than
 /// one chunk carries `(n/total)` markers. Input with nothing to show gives no
-/// chunks, since Telegram refuses an empty message.
+/// chunks, since Telegram refuses an empty message. Past 512 KiB of rendered
+/// text the rest is dropped and a note says so.
 pub fn render(markdown: &str) -> Vec<Chunk> {
     render_with_limit(markdown, MESSAGE_MAX_UTF16)
 }
 
 /// [`render`] with another limit, in UTF-16 units; at least 32 is used.
 pub fn render_with_limit(markdown: &str, limit: usize) -> Vec<Chunk> {
+    render_doc(markdown).chunks(limit.max(MIN_LIMIT))
+}
+
+fn render_doc(markdown: &str) -> Doc {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
@@ -54,8 +76,11 @@ pub fn render_with_limit(markdown: &str, limit: usize) -> Vec<Chunk> {
     let mut renderer = Renderer::default();
     for event in Parser::new_ext(markdown, options) {
         renderer.event(event);
+        if renderer.truncated {
+            break;
+        }
     }
-    renderer.doc.chunks(limit.max(MIN_LIMIT))
+    renderer.finish()
 }
 
 /// An HTML tag Telegram supports. A span's tags are listed outermost first,
@@ -110,18 +135,44 @@ impl Tag {
 /// These four are the only named entities Telegram decodes.
 fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
+        escape_char(c, out);
+    }
+}
+
+fn escape_char(c: char, out: &mut String) {
+    match c {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        _ => out.push(c),
     }
 }
 
 fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
+}
+
+/// Whether Telegram would refuse `text` as empty. Besides whitespace that
+/// covers what its server removes, replaces with a space or ignores.
+fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\u{30a}'
+                    | '\u{333}'
+                    | '\u{33f}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2800}'
+                    | '\u{feff}'
+                    | '\u{fffc}'
+                    | '\u{e0000}'..='\u{e007f}'
+            )
+    })
 }
 
 struct Span {
@@ -157,10 +208,13 @@ impl Doc {
     }
 
     fn chunks(&self, limit: usize) -> Vec<Chunk> {
-        let ranges = if self.text.trim().is_empty() {
+        let end = self.text.trim_end().len();
+        let ranges = if is_blank(&self.text) {
             Vec::new()
-        } else if utf16_len(self.text.trim_end()) <= limit {
-            vec![(0, self.text.trim_end().len())]
+        } else if utf16_len(&self.text[..end]) <= limit
+            && self.html_within(0, end, HTML_MAX_BYTES).1 == end
+        {
+            vec![(0, end)]
         } else {
             self.split(limit - MARKER_RESERVE)
         };
@@ -179,14 +233,15 @@ impl Doc {
                     plain = self.plain(start, end, false) + &marker;
                 }
                 Chunk {
-                    html: self.html(start, end) + &marker,
+                    html: self.html_within(start, end, usize::MAX).0 + &marker,
                     plain,
                 }
             })
             .collect()
     }
 
-    /// Byte ranges of at most `budget` UTF-16 units each, blank ones dropped.
+    /// Byte ranges of at most `budget` UTF-16 units each, whose HTML leaves
+    /// room for a marker too. Blank ones are dropped.
     fn split(&self, budget: usize) -> Vec<(usize, usize)> {
         let mut ranges = Vec::new();
         let mut start = 0;
@@ -204,6 +259,10 @@ impl Doc {
                     units > budget
                 })
                 .map_or(rest.len(), |(index, _)| index);
+            // Never zero: one character fits with the longest URL around it,
+            // even if all of that is escaped.
+            let html_budget = HTML_MAX_BYTES - MARKER_RESERVE;
+            let window = self.html_within(start, start + window, html_budget).1 - start;
             let (len, skip) = if window == rest.len() {
                 (window, 0)
             } else {
@@ -215,7 +274,7 @@ impl Doc {
             } else {
                 piece.trim_end()
             };
-            if !kept.trim().is_empty() {
+            if !is_blank(kept) {
                 ranges.push((start, start + kept.len()));
             }
             start += len + skip;
@@ -269,10 +328,13 @@ impl Doc {
         pieces
     }
 
-    fn html(&self, start: usize, end: usize) -> String {
+    /// The HTML of a byte range, stopping before it exceeds `budget` bytes,
+    /// and the offset where it stopped. Any shorter range has shorter HTML.
+    fn html_within(&self, start: usize, end: usize, budget: usize) -> (String, usize) {
         let mut out = String::new();
         let mut open: &[Tag] = &[];
-        for (text, tags) in self.pieces(start, end) {
+        let mut stop = start;
+        'pieces: for (text, tags) in self.pieces(start, end) {
             let shared = open.iter().zip(tags).take_while(|(a, b)| a == b).count();
             for tag in open[shared..].iter().rev() {
                 out.push_str(tag.close());
@@ -281,12 +343,21 @@ impl Doc {
                 tag.open(&mut out);
             }
             open = tags;
-            escape(text, &mut out);
+            let closing: usize = tags.iter().map(|tag| tag.close().len()).sum();
+            for c in text.chars() {
+                let before = out.len();
+                escape_char(c, &mut out);
+                if out.len() + closing > budget {
+                    out.truncate(before);
+                    break 'pieces;
+                }
+                stop += c.len_utf8();
+            }
         }
         for tag in open.iter().rev() {
             out.push_str(tag.close());
         }
-        out
+        (out, stop)
     }
 
     fn plain(&self, start: usize, end: usize, with_urls: bool) -> String {
@@ -325,7 +396,8 @@ fn append_url(out: &mut String, link: Option<(Rc<str>, usize)>) {
 
 /// Whether `url` may become a link. Only web links do: `tg://` can trigger
 /// in-app actions and mentions, which agent output must not. Anything else is
-/// shown as text.
+/// shown as text, and so is a web link Telegram would silently drop, such as
+/// one to `localhost`, since its URL would be lost.
 fn is_linkable(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -333,9 +405,28 @@ fn is_linkable(url: &str) -> bool {
     ["http", "https"]
         .iter()
         .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-        && !rest.is_empty()
+        && has_linkable_host(rest)
         && url.len() <= URL_MAX_BYTES
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Telegram's rule for the host and port of a link: a dot or an IPv6 literal,
+/// and a real port number if any. `rest` is the URL after its `://`.
+fn has_linkable_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (host, port) = match host.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (host, None),
+    };
+    let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let named = match address {
+        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+        None => host.contains('.') && host != ".",
+    };
+    named && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port > 0))
 }
 
 struct Link {
@@ -357,14 +448,55 @@ struct Renderer {
     italic: usize,
     strike: usize,
     links: Vec<Link>,
-    /// The open code or HTML block, held back to trim its final newline.
-    block: Option<String>,
-    language: Option<Rc<str>>,
+    /// The open code or HTML block and its style, held back to trim its final
+    /// newline.
+    block: Option<(String, Option<Tag>)>,
     /// The open table's rows; while set, text goes to the last cell.
     table: Option<Vec<Vec<String>>>,
+    /// Bytes spent of [`OUTPUT_MAX_BYTES`].
+    used: usize,
+    /// The part of `used` that is in `block` or `table`, which is spent again
+    /// when those are written out.
+    held: usize,
+    /// Set once something did not fit. Rendering stops there.
+    truncated: bool,
 }
 
 impl Renderer {
+    /// Spend the output budget on `text`, returning the part that fits.
+    fn admit<'a>(&mut self, text: &'a str) -> &'a str {
+        let mut len = text.len();
+        let room = OUTPUT_MAX_BYTES - self.used;
+        let mut spent = len;
+        if len > room {
+            self.truncated = true;
+            spent = room;
+            len = room;
+            while !text.is_char_boundary(len) {
+                len -= 1;
+            }
+        }
+        self.used += spent;
+        if self.block.is_some() || self.table.is_some() {
+            self.held += spent;
+        }
+        &text[..len]
+    }
+
+    /// Return the budget of a held block that is about to be written out.
+    fn release(&mut self) {
+        self.used -= std::mem::take(&mut self.held);
+    }
+
+    fn finish(mut self) -> Doc {
+        if self.truncated {
+            self.end_table();
+            self.end_held_block();
+            self.doc.push(&format!("\n\n{TRUNCATED}"), Vec::new());
+        }
+        self.doc
+    }
+
     /// The tags for text at this point. Telegram allows code inside a quote
     /// only, so a link keeps its target over the code style and code drops
     /// the emphasis around it.
@@ -402,7 +534,9 @@ impl Renderer {
             } else {
                 Vec::new()
             };
-            self.doc.push(&"\n".repeat(newlines), tags);
+            let newlines = "\n".repeat(newlines);
+            let newlines = self.admit(&newlines);
+            self.doc.push(newlines, tags);
         }
     }
 
@@ -412,13 +546,28 @@ impl Renderer {
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        if let Some(cell) = self.cell() {
-            cell.push_str(&text.replace('\n', " "));
+        if self.table.is_some() {
+            let text = text.replace('\n', " ");
+            let text = self.admit(&text);
+            if let Some(cell) = self.cell() {
+                cell.push_str(text);
+            }
             return;
         }
         self.flush();
         let tags = self.tags(code);
-        self.doc.push(&text, tags);
+        let text = self.admit(&text);
+        self.doc.push(text, tags);
+    }
+
+    fn push_or_hold(&mut self, text: &str) {
+        if self.block.is_none() {
+            return self.push(text, None);
+        }
+        let text = self.admit(text);
+        if let Some((block, _)) = &mut self.block {
+            block.push_str(text);
+        }
     }
 
     fn cell(&mut self) -> Option<&mut String> {
@@ -451,10 +600,14 @@ impl Renderer {
             self.flush();
         }
         let start = self.sink_len();
+        // A preformatted table cannot hold links.
+        let linkable = self.table.is_none() && is_linkable(url);
+        if linkable {
+            self.admit(url);
+        }
         self.links.push(Link {
             url: url.into(),
-            // A preformatted table cannot hold links.
-            linkable: self.table.is_none() && is_linkable(url),
+            linkable,
             start,
         });
     }
@@ -467,65 +620,83 @@ impl Renderer {
             let url = self.links[self.links.len() - 1].url.clone();
             self.push(&url, None);
         }
-        let label = match self.cell() {
-            Some(cell) => cell[start..].to_string(),
-            None => self.doc.text[start..].to_string(),
-        };
         let linked = self.links.iter().any(|link| link.linkable);
         let link = self.links.pop();
+        let sink = match self.cell() {
+            Some(cell) => cell.as_str(),
+            None => self.doc.text.as_str(),
+        };
+        let named = link.as_ref().is_some_and(|link| sink[start..] != *link.url);
         self.push(suffix, None);
         if let Some(link) = link
             && !linked
-            && *label != *link.url
+            && named
         {
             self.push(&format!(" ({})", link.url), None);
         }
     }
 
+    fn end_held_block(&mut self) {
+        let Some((text, style)) = self.block.take() else {
+            return;
+        };
+        self.release();
+        self.push(text.trim_end_matches('\n'), style);
+    }
+
     fn end_table(&mut self) {
-        let rows = self.table.take().unwrap_or_default();
+        let Some(rows) = self.table.take() else {
+            return;
+        };
+        self.release();
         let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let widths: Vec<usize> = (0..columns)
-            .map(|column| {
-                rows.iter()
-                    .filter_map(|row| row.get(column))
-                    .map(|cell| cell.chars().count())
-                    .max()
-                    .unwrap_or(0)
-                    .min(COLUMN_PAD_MAX)
-            })
-            .collect();
-        let mut lines: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                let cells: Vec<String> = row
-                    .iter()
-                    .zip(&widths)
-                    .map(|(cell, width)| format!("{cell:<width$}"))
-                    .collect();
-                cells.join(" | ").trim_end().to_string()
-            })
-            .collect();
-        let rule: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
-        lines.insert(lines.len().min(1), rule.join("-+-"));
-        self.push(&lines.join("\n"), Some(Tag::Pre(None)));
+        let mut widths = vec![0; columns];
+        for row in &rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = cell.chars().count().min(COLUMN_PAD_MAX).max(*width);
+            }
+        }
+        // Padding can outweigh the cells many times over, so the budget is
+        // checked per cell. The finished text is then spent by `push`.
+        let room = OUTPUT_MAX_BYTES - self.used;
+        let mut text = String::new();
+        'rows: for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            let start = text.len();
+            for (column, (cell, width)) in row.iter().zip(&widths).enumerate() {
+                if text.len() > room {
+                    break 'rows;
+                }
+                let separator = if column > 0 { " | " } else { "" };
+                text.push_str(&format!("{separator}{cell:<width$}"));
+            }
+            text.truncate(start + text[start..].trim_end().len());
+            if index == 0 {
+                text.push('\n');
+                for (column, width) in widths.iter().enumerate() {
+                    if text.len() > room {
+                        break 'rows;
+                    }
+                    let separator = if column > 0 { "-+-" } else { "" };
+                    text.push_str(separator);
+                    text.push_str(&"-".repeat(*width));
+                }
+            }
+        }
+        self.push(&text, Some(Tag::Pre(None)));
     }
 
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) => match &mut self.block {
-                Some(block) => block.push_str(&text),
-                None => self.push(&text, None),
-            },
+            Event::Text(text) => self.push_or_hold(&text),
             Event::Code(code) => self.push(&code.replace('\n', " "), Some(Tag::Code)),
             // Shown literally: dropping it would silently turn prose such as
             // `Vec<String>` into something else.
-            Event::Html(html) => match &mut self.block {
-                Some(block) => block.push_str(&html),
-                None => self.push(&html, None),
-            },
+            Event::Html(html) => self.push_or_hold(&html),
             Event::InlineHtml(html) => {
                 let is_break = matches!(
                     html.to_ascii_lowercase().as_str(),
@@ -558,17 +729,19 @@ impl Renderer {
             }
             Md::CodeBlock(_) | Md::HtmlBlock => {
                 self.start_block();
-                self.block = Some(String::new());
-                if let Md::CodeBlock(CodeBlockKind::Fenced(info)) = tag {
-                    self.language = language(&info);
-                }
+                let style = match tag {
+                    Md::CodeBlock(CodeBlockKind::Fenced(info)) => Some(Tag::Pre(language(&info))),
+                    Md::CodeBlock(CodeBlockKind::Indented) => Some(Tag::Pre(None)),
+                    _ => None,
+                };
+                self.block = Some((String::new(), style));
             }
             Md::List(first) => self.lists.push(first),
             Md::Item => {
                 if self.pending == 0 && !self.doc.text.ends_with('\n') {
                     self.pending = 1;
                 }
-                let indent = "  ".repeat(self.lists.len().saturating_sub(1));
+                let indent = "  ".repeat(self.lists.len().saturating_sub(1).min(INDENT_DEPTH_MAX));
                 let marker = match self.lists.last_mut() {
                     Some(Some(number)) => {
                         let marker = format!("{number}. ");
@@ -592,6 +765,9 @@ impl Renderer {
                 if let Some(row) = self.table.as_mut().and_then(|rows| rows.last_mut()) {
                     row.push(String::new());
                 }
+                // An empty cell still costs a separator, and the parser adds
+                // empty cells to rows that lack some.
+                self.admit(" | ");
             }
             Md::Emphasis => self.italic += 1,
             Md::Strong => self.bold += 1,
@@ -620,15 +796,8 @@ impl Renderer {
                 self.quote -= 1;
                 self.end_block();
             }
-            TagEnd::CodeBlock => {
-                let code = self.block.take().unwrap_or_default();
-                let language = self.language.take();
-                self.push(code.trim_end_matches('\n'), Some(Tag::Pre(language)));
-                self.end_block();
-            }
-            TagEnd::HtmlBlock => {
-                let html = self.block.take().unwrap_or_default();
-                self.push(html.trim_end_matches('\n'), None);
+            TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+                self.end_held_block();
                 self.end_block();
             }
             TagEnd::List(_) => {
@@ -741,7 +910,8 @@ mod tests {
             let text = parse(&chunk.html).unwrap_or_else(|e| panic!("{e} in {chunk:?}"));
             assert!(text.encode_utf16().count() <= limit, "{chunk:?}");
             assert!(chunk.plain.encode_utf16().count() <= limit, "{chunk:?}");
-            assert!(!text.trim().is_empty());
+            assert!(chunk.html.len() <= HTML_MAX_BYTES, "{}", chunk.html.len());
+            assert!(!is_blank(&text));
             let marker = format!("\n({}/{total})", index + 1);
             assert_eq!(text.ends_with(&marker), total > 1, "{chunk:?}");
         }
@@ -839,6 +1009,136 @@ mod tests {
     }
 
     #[test]
+    fn links_telegram_would_drop_keep_their_url() {
+        for url in [
+            "http://localhost:5173/",
+            "http://localhost/a.b",
+            "http://localhost?a.b",
+            "http://localhost#a.b",
+            "http://me.x@localhost:80/",
+            "http://user:p.w@build",
+            "http://[::zz]/",
+            "http://e.com:0/",
+            "http://e.com:99999/",
+            "http://./",
+        ] {
+            let expected = format!("preview ({url})");
+            assert_eq!(one(&format!("[preview]({url})")), expected);
+        }
+        for url in [
+            "http://127.0.0.1:5173/",
+            "http://[::1]:5173/",
+            "http://[2001:db8::1]",
+            "https://user:pw@e.com:8443/x",
+            "https://e.com?a@b:c",
+        ] {
+            let expected = format!("<a href=\"{url}\">preview</a>");
+            assert_eq!(one(&format!("[preview]({url})")), expected);
+        }
+    }
+
+    #[test]
+    fn list_indent_stops_growing_with_depth() {
+        // Nine levels are indented in full.
+        let nested: Vec<String> = (0..11).map(|n| "  ".repeat(n) + "- x").collect();
+        let shown: Vec<String> = (0..11_usize)
+            .map(|n| "  ".repeat(n.min(8)) + "- x")
+            .collect();
+        assert_eq!(one(&nested.join("\n")), shown.join("\n"));
+        let chunks = check(&("- ".repeat(2000) + "x"), 4096);
+        assert!(chunks.len() < 12, "{}", chunks.len());
+    }
+
+    /// Everything rendered, and whether it ends in the truncation note.
+    fn bounded(markdown: &str) -> bool {
+        let doc = render_doc(markdown);
+        assert!(doc.text.len() <= OUTPUT_MAX_BYTES + TRUNCATED.len() + 2);
+        assert_eq!(render_doc(markdown).text, doc.text);
+        doc.text.ends_with(TRUNCATED)
+    }
+
+    #[test]
+    fn output_is_bounded_with_a_note() {
+        let over = OUTPUT_MAX_BYTES + 1;
+        let columns = 600;
+        // Rows of one cell, which the parser fills up to the header's width.
+        let sparse = format!(
+            "{}\n{}\n{}",
+            "|a".repeat(columns),
+            "|-".repeat(columns),
+            "|b\n".repeat(400)
+        );
+        // Little text, but every cell is padded to the widest.
+        let padded = format!(
+            "{}\n{}\n{}",
+            format!("|{}", "w".repeat(30)).repeat(columns),
+            "|-".repeat(columns),
+            ("|b".repeat(columns) + "\n").repeat(40)
+        );
+        let links = format!("[x](https://e.com/{}) ", "u".repeat(2000)).repeat(300);
+        for (name, markdown) in [
+            ("text", "a".repeat(over)),
+            ("multibyte", "\u{20ac}".repeat(over / 3 + 1)),
+            (
+                "code",
+                format!("```rust\n{}\n```", "a\n".repeat(over / 2 + 1)),
+            ),
+            ("html", format!("<div>\n{}", "a\n".repeat(over / 2 + 1))),
+            ("lists", ("- ".repeat(50) + "x\n\n").repeat(1000)),
+            ("sparse table", sparse),
+            ("padded table", padded),
+            ("links", links),
+        ] {
+            assert!(bounded(&markdown), "{name}");
+        }
+        assert!(!bounded(&"a".repeat(OUTPUT_MAX_BYTES)));
+        // A block is held back before it is written, which must not count
+        // twice.
+        assert!(!bounded(&format!(
+            "```\n{}\n```",
+            "a".repeat(OUTPUT_MAX_BYTES - 1)
+        )));
+    }
+
+    #[test]
+    fn a_truncated_block_is_valid_and_shows_the_note() {
+        let code = format!("```rust\n{}\n```\n\nend", "a\n".repeat(OUTPUT_MAX_BYTES));
+        let chunks = check(&code, 4096);
+        let last = &chunks.last().unwrap().html;
+        assert!(
+            last.contains(&format!("</code></pre>\n\n{TRUNCATED}\n(")),
+            "{last}"
+        );
+        assert!(!last.contains("end"));
+    }
+
+    #[test]
+    fn html_bytes_are_bounded_too() {
+        // The text of each fits one message.
+        let url = format!("https://e.com/{}", "u".repeat(1000));
+        let quotes = format!("https://e.com/{}", "\"".repeat(2000));
+        for markdown in [
+            format!("[x]({url}) ").repeat(100),
+            format!("> **[x]({quotes})** [y]({url})\n").repeat(20),
+            "`\"` ".repeat(2000),
+        ] {
+            let chunks = check(&markdown, 4096);
+            assert!(chunks.len() > 1);
+        }
+        let chunks = check(&format!("[x]({url}) ").repeat(100), 4096);
+        let links: usize = chunks.iter().map(|c| c.html.matches("<a ").count()).sum();
+        assert_eq!(links, 100);
+        assert_eq!(chunks.len(), 4);
+        // Exactly at the limit, and one over.
+        for over in 0..12 {
+            let pad = "a".repeat(HTML_MAX_BYTES % 6 + over);
+            let text = "\"".repeat(HTML_MAX_BYTES / 6) + &pad;
+            let expected = if over == 0 { 1 } else { 2 };
+            assert_eq!(check(&text, 10_000).len(), expected, "{over}");
+        }
+    }
+
+    #[test]
     fn blocks_degrade_to_readable_text() {
         assert_eq!(one("## Notes\n\ntext\nmore"), "<b>Notes</b>\n\ntext\nmore");
         assert_eq!(
@@ -878,6 +1178,24 @@ mod tests {
         for markdown in ["", "  \n\n", "```\n```", "```\n\n \n```", "\u{1}"] {
             assert_eq!(render(markdown), vec![], "{markdown:?}");
         }
+        for blank in [
+            '\u{2800}',
+            '\u{180e}',
+            '\u{fffc}',
+            '\u{202e}',
+            '\u{200b}',
+            '\u{feff}',
+            '\u{a0}',
+            '\u{e0020}',
+        ] {
+            for markdown in [format!("{blank}"), format!("# {blank}\n\n`{blank}`")] {
+                assert_eq!(render(&markdown), vec![], "{markdown:?}");
+            }
+            assert_eq!(render(&format!("{blank}a")).len(), 1);
+        }
+        // Nor is a blank stretch sent as a message of its own.
+        let chunks = check(&format!("a\n\n{}\n\nb", "\u{2800}".repeat(100)), 40);
+        assert_eq!(chunks.len(), 2);
     }
 
     #[test]
