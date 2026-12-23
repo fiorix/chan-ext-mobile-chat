@@ -99,21 +99,26 @@ impl SenderSettings for SettingsStore {
     }
 
     fn set_allow(&mut self, phone: &str, allow: bool) -> Result<()> {
-        let phone = phone.trim_start_matches('+');
-        self.update(|settings| {
-            let listed = settings.allow.iter().any(|known| known == phone);
-            let pinned = settings.lids.contains_key(phone);
+        let phone = phone.trim_start_matches('+').to_string();
+        let change = move |settings: &mut Settings| {
+            let listed = settings.allow.contains(&phone);
+            let pinned = settings.lids.contains_key(&phone);
             if allow == listed && (allow || !pinned) {
                 return false;
             }
             if allow {
-                settings.allow.push(phone.to_string());
+                settings.allow.push(phone.clone());
             } else {
-                settings.allow.retain(|known| known != phone);
+                settings.allow.retain(|known| *known != phone);
             }
-            settings.lids.remove(phone);
+            settings.lids.remove(&phone);
             true
-        })
+        };
+        // Taking someone off the list holds even if it cannot be saved.
+        match allow {
+            true => self.update(change),
+            false => self.update_regardless(change),
+        }
     }
 
     fn record_lid(&mut self, phone: &str, lid: &str) -> Result<()> {
@@ -209,6 +214,20 @@ mod tests {
 
     fn path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("settings.json")
+    }
+
+    #[test]
+    fn taking_someone_off_the_list_holds_while_it_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        store.set_allow("447700900123", true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(path(&dir), "{").unwrap();
+        assert!(store.set_allow("447700900123", false).is_err());
+        assert!(!store.allows_phone("447700900123"));
+        assert!(store.set_allow("447700900124", true).is_err());
+        assert!(!store.allows_phone("447700900124"));
+        assert_eq!(fs::read_to_string(path(&dir)).unwrap(), "{");
     }
 
     #[test]

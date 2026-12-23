@@ -74,8 +74,11 @@ pub enum Outcome {
     Dispatched,
     Answered,
     Cancelled,
-    /// `/agent cancel` with no question pending.
+    /// `/agent cancel` with no question waiting that this chat was sent.
     NothingToCancel,
+    /// It was not certain which question an answer or cancel was for, or that
+    /// question was settled. `detail` is what the sender was told.
+    NotAnswered,
     StatusReplied,
     /// The routing queue was full, so the message was neither logged nor run.
     QueueDropped,
@@ -1538,6 +1541,7 @@ mod tests {
             (Outcome::Answered, "answered"),
             (Outcome::Cancelled, "cancelled"),
             (Outcome::NothingToCancel, "nothing_to_cancel"),
+            (Outcome::NotAnswered, "not_answered"),
             (Outcome::StatusReplied, "status_replied"),
             (Outcome::QueueDropped, "queue_dropped"),
             (Outcome::Failed, "failed"),

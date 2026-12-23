@@ -5,7 +5,7 @@
 use bridge_core::host::EntryView;
 use bridge_core::transport::{Rendered, Transport};
 
-pub use bridge_core::route_out::primed_cursor;
+pub use bridge_core::route_out::{primed_cursor, primed_cursor_with_questions};
 pub use bridge_core::store::ChatMeta;
 
 use crate::settings::Settings;
