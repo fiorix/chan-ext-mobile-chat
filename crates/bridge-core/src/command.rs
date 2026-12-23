@@ -35,6 +35,11 @@ pub const REPLY_STALE: &str =
 /// Auto-reply for a command stamped ahead of this host's clock (debounced).
 pub const REPLY_FUTURE: &str = "That command's timestamp is ahead of this computer's clock, so it was ignored. Check the clock and send it again.";
 
+/// Reply while the settings file cannot be read: it may hold a revocation that
+/// is not in force. Not debounced, since silence would read as success.
+pub const REPLY_SETTINGS: &str = "The bridge cannot read its settings file, so nothing was sent. \
+Fix the file, then send this again.";
+
 /// How far ahead of this host's clock a command may be stamped. Absorbs clock
 /// skew; anything further ahead has no trustworthy age and is refused.
 pub const COMMAND_FUTURE_SKEW_SECS: i64 = 60;
@@ -67,7 +72,9 @@ pub fn parse(body: &str) -> Option<Command> {
 /// A bare 1-based integer selects the pending question's option by position;
 /// anything else is a free-text answer.
 pub fn answer_option(text: &str) -> Option<usize> {
-    let n: usize = text.parse().ok()?;
+    // `parse` alone would also take a leading plus sign.
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    let n: usize = text.parse().ok().filter(|_| digits)?;
     (n > 0).then_some(n)
 }
 
@@ -160,6 +167,7 @@ mod tests {
         assert_eq!(answer_option("0"), None);
         assert_eq!(answer_option("-1"), None);
         assert_eq!(answer_option("1.5"), None);
+        assert_eq!(answer_option("+1"), None);
     }
 
     #[test]

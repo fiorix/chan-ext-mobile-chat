@@ -26,6 +26,33 @@ pub trait Transport: 'static {
     fn log_text(chunk: &str) -> String {
         chunk.to_string()
     }
+
+    /// Whether a logged message is the last one of a question, going by the
+    /// instructions every question ends with. Only asked about questions the
+    /// settings say nothing about. When in doubt it is not, and the question
+    /// cannot be answered from the chat.
+    fn ends_question(_logged: &str) -> bool {
+        false
+    }
+}
+
+/// [`Transport::ends_question`] for questions that end with `instructions`,
+/// which the last of several messages follows with a `(2/2)` marker. The same
+/// words in the middle of a question do not count.
+pub fn ends_with_instructions(logged: &str, instructions: &str) -> bool {
+    let logged = logged.trim_end();
+    let marker = logged.rsplit_once('\n').and_then(|(text, line)| {
+        let (part, total) = line.strip_prefix('(')?.strip_suffix(')')?.split_once('/')?;
+        Some((
+            text,
+            part.parse::<usize>().ok()?,
+            total.parse::<usize>().ok()?,
+        ))
+    });
+    match marker {
+        Some((text, part, total)) => part == total && text.trim_end().ends_with(instructions),
+        None => logged.ends_with(instructions),
+    }
 }
 
 /// An entry rendered for sending.
@@ -36,4 +63,24 @@ pub struct Rendered {
     pub text: String,
     /// The messages to send, in order.
     pub chunks: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_message_ends_with_the_instructions() {
+        for (logged, expected) in [
+            ("Delete it?\n\nReply now", true),
+            ("Delete it?\n\nReply now\n(2/2)", true),
+            ("Someone wrote: Reply now\n(1/2)", false),
+            ("Reply now or later", false),
+            ("Reply now\n(x/2)", false),
+            ("", false),
+        ] {
+            let ends = ends_with_instructions(logged, "Reply now");
+            assert_eq!(ends, expected, "{logged:?}");
+        }
+    }
 }

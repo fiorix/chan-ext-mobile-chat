@@ -3,7 +3,7 @@
 
 use bridge_core::answer::one_line;
 use bridge_core::host::{EntryView, QuestionStatus};
-use bridge_core::transport::{Rendered, Transport};
+use bridge_core::transport::{Rendered, Transport, ends_with_instructions};
 use sha2::{Digest, Sha256};
 
 use crate::api::{Button, InlineKeyboard};
@@ -27,6 +27,9 @@ const TAG_BYTES: usize = 16;
 
 const CALLBACK_PREFIX: &str = "q:";
 
+/// What every question ends with.
+const GROUP_HINT: &str = "In a group, reply with /agent and your answer, or /agent cancel.";
+
 impl Transport for Telegram {
     const NAME: &'static str = "Telegram";
     const LOG_TAG: &'static str = "telegram";
@@ -47,6 +50,10 @@ impl Transport for Telegram {
 
     fn log_text(chunk: &str) -> String {
         html_to_text(chunk, true)
+    }
+
+    fn ends_question(logged: &str) -> bool {
+        ends_with_instructions(logged, GROUP_HINT)
     }
 }
 
@@ -87,7 +94,8 @@ fn question_markdown(entry: &EntryView) -> String {
     };
     out.push('\n');
     out.push_str(&escape_markdown(hint));
-    out.push_str(" In a group, reply with /agent and your answer, or /agent cancel.");
+    out.push(' ');
+    out.push_str(GROUP_HINT);
     out
 }
 
@@ -194,6 +202,20 @@ mod tests {
     use super::*;
     use crate::api::CALLBACK_DATA_MAX_BYTES;
     use crate::testing::{options, question};
+
+    /// Only that message can be replied to with an answer.
+    #[test]
+    fn the_last_message_of_a_question_is_recognized() {
+        for words in (0..1700).step_by(17) {
+            let mut entry = question("q1", &["Local", "Remote"]);
+            entry.body = "word ".repeat(words) + GROUP_HINT;
+            let chunks = Telegram::render(&entry).chunks;
+            let ends = |chunk: &String| Telegram::ends_question(&Telegram::log_text(chunk));
+            let (last, earlier) = chunks.split_last().unwrap();
+            assert!(ends(last), "{last}");
+            assert!(!earlier.iter().any(ends));
+        }
+    }
 
     #[test]
     fn a_question_lists_its_options_verbatim() {

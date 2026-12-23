@@ -391,11 +391,24 @@ impl Renderer {
                 | TagEnd::DefinitionListTitle
                 | TagEnd::DefinitionListDefinition,
             ) => self.pending = 2,
-            // Raw HTML has no WhatsApp equivalent; its contents arrive as
-            // Html events and are dropped.
+            // Shown literally: dropping it would turn "push to <main>?" into a
+            // different question.
             Event::Start(Tag::HtmlBlock) => self.flush(),
-            Event::End(TagEnd::HtmlBlock) => self.pending = 2,
-            Event::Html(_) | Event::InlineHtml(_) | Event::TaskListMarker(_) => {}
+            Event::End(TagEnd::HtmlBlock) => {
+                while self.out.ends_with('\n') {
+                    self.out.pop();
+                }
+                self.pending = 2;
+            }
+            Event::Html(html) => self.text(&html),
+            Event::InlineHtml(html) => {
+                let is_break = matches!(
+                    html.to_ascii_lowercase().as_str(),
+                    "<br>" | "<br/>" | "<br />"
+                );
+                self.text(if is_break { "\n" } else { &html });
+            }
+            Event::TaskListMarker(_) => {}
         }
     }
 }
@@ -403,6 +416,22 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_is_shown_as_written() {
+        for (markdown, expected) in [
+            ("push to <main>?", "push to <main>?"),
+            ("Use Vec<String> <b>now</b>", "Use Vec<String> <b>now</b>"),
+            ("a<br>b", "a\nb"),
+            ("<a_b>", "<a\\_b>"),
+            (
+                "one\n\n<details>\nrm -rf\n</details>\n\ntwo",
+                "one\n\n<details>\nrm -rf\n</details>\n\ntwo",
+            ),
+        ] {
+            assert_eq!(render(markdown), expected);
+        }
+    }
 
     /// Strip a trailing `(n/total)` marker, returning the chunk body.
     fn without_marker(chunk: &str) -> &str {

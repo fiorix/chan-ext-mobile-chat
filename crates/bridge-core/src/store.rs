@@ -105,14 +105,13 @@ pub struct ChatDir {
     pub meta: ChatMeta,
 }
 
-/// One message of an entry, or a note that the entry was given up on.
+/// One message of an entry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SentPart {
     pub entry: String,
     pub message: String,
-    /// Unix time by the local clock.
-    pub at: i64,
-    pub failed: bool,
+    /// As logged.
+    pub text: String,
 }
 
 /// The on-disk chat store: chat directories, JSONL logs and rotation.
@@ -384,15 +383,16 @@ impl<T: Transport> ChatStore<T> {
                 .split(|byte| *byte == b'\n')
                 .filter_map(|line| serde_json::from_slice::<LogRecord>(line).ok())
                 .filter(|record| {
-                    record.from_me && record.conversation.as_deref() == Some(conversation)
+                    record.from_me
+                        && record.origin.as_deref() == Some("agent")
+                        && record.conversation.as_deref() == Some(conversation)
                 });
             for record in records {
-                if let (Some(entry), Some(origin)) = (record.entry, record.origin) {
+                if let Some(entry) = record.entry {
                     parts.push(SentPart {
                         entry,
                         message: record.id,
-                        at: i64::try_from(record.ts_unix).unwrap_or(i64::MAX),
-                        failed: origin != "agent",
+                        text: record.text.unwrap_or_default(),
                     });
                 }
             }
@@ -521,8 +521,10 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
         return Err(error);
     }
     rename_replace(&tmp, path)?;
+    // The new record is in place now, so an error here would be taken for "not
+    // written". All that is at stake is whether it survives a power cut.
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    let _ = fs::File::open(parent).and_then(|parent| parent.sync_all());
     Ok(())
 }
 

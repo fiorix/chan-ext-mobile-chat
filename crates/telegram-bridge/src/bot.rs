@@ -34,10 +34,6 @@ const FORWARDER_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the status checks that `settings.json` can still be read.
 const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long an unreadable `settings.json` may be an editor caught mid-write.
-/// Past that it may hide a revocation, so nobody commands anything.
-const UNREADABLE_GRACE: Duration = Duration::from_secs(3);
-
 /// How long shutdown lets the update being handled finish. Cutting it off
 /// loses it, since it is already logged.
 const HANDLER_GRACE: Duration = Duration::from_secs(2);
@@ -224,23 +220,22 @@ impl Shared {
         }
     }
 
+    pub(crate) async fn is_enabled(&self, chat_id: i64) -> bool {
+        self.settings.lock().await.get().is_enabled(chat_id)
+    }
+
     /// Why the settings cannot be relied on, if they cannot.
     pub(crate) async fn settings_error(&self) -> Option<String> {
-        settings_error(&mut *self.settings.lock().await)
+        self.settings.lock().await.fault()
     }
 
     pub(crate) async fn enroll(&self, user: &User) -> Result<()> {
         let (id, label, now) = (user.id, names::label(user), self.now());
         let mut settings = self.settings.lock().await;
-        let before = settings.get().clone();
         let saved = settings.update(|doc| {
             doc.enroll(id, label, now);
             true
         });
-        if saved.is_err() {
-            // Access that would vanish at a restart was not granted.
-            settings.restore(before);
-        }
         drop(settings);
         self.changed();
         saved.context("saving an enrollment")
@@ -267,7 +262,7 @@ impl Shared {
     /// something irreversible.
     pub(crate) async fn still_permits(&self, user: &User, chat_id: i64, binding: &Binding) -> bool {
         let mut settings = self.settings.lock().await;
-        if settings_error(&mut settings).is_some() {
+        if settings.fault().is_some() {
             return false;
         }
         let document = settings.get();
@@ -573,15 +568,10 @@ impl Bot {
         shared.open_chat(chat_id, kind, &name, shared.now()).await?;
         {
             let mut settings = shared.settings.lock().await;
-            let before = settings.get().clone();
-            if !allowed(&before) {
+            if !allowed(settings.get()) {
                 bail!(refusal);
             }
-            // Access that would vanish at a restart was not granted.
-            if let Err(error) = settings.set_record(&chat_id.to_string(), true) {
-                settings.restore(before);
-                return Err(error);
-            }
+            settings.set_record(&chat_id.to_string(), true)?;
         }
         lock(&shared.seen).remove(chat_id);
         shared.changed();
@@ -649,17 +639,12 @@ impl Bot {
         if settings.bound_epoch(&key, owner, conversation).is_some() {
             return Ok(());
         }
-        let before = settings.get().clone();
-        let saved = match cursor {
+        match cursor {
             Some((entry, open)) => {
                 settings.set_binding_at(&key, conversation, owner, entry.as_deref(), open)
             }
             None => settings.update(|doc| doc.bind_unprimed(chat_id, owner, conversation)),
-        };
-        if let Err(error) = saved {
-            settings.restore(before);
-            return Err(error);
-        }
+        }?;
         drop(settings);
         shared.changed();
         Ok(())
@@ -734,13 +719,6 @@ fn user_info(allow: &BTreeMap<i64, AllowedUser>, id: i64) -> Option<AllowedUserI
         label: user.label.clone(),
         added: user.added,
     })
-}
-
-fn settings_error(settings: &mut SettingsStore) -> Option<String> {
-    settings
-        .unreadable()
-        .filter(|unreadable| unreadable.age() >= UNREADABLE_GRACE)
-        .map(|unreadable| unreadable.error.clone())
 }
 
 fn system_clock() -> Clock {
