@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-chat-extension"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-bridge"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bridge-core",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-bridge"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bridge-core",

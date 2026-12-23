@@ -2,7 +2,11 @@
 
 This file records notable development history and design decisions. Reference documentation describes only the repository's current behavior and contracts.
 
-## Unreleased
+## 2026-12-23
+
+### v0.6.0
+
+Drive a running agent from a Telegram bot as well as WhatsApp. On WhatsApp, answering a question now requires replying to it.
 
 ### Telegram bridge
 
