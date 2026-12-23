@@ -9,9 +9,9 @@ This file records notable development history and design decisions. Reference do
 Add an opt-in Telegram bot as a second way to drive a running agent from a phone, next to the WhatsApp bridge and independent of it.
 
 - Add the `[telegram]` configuration section and the default-on `telegram` cargo feature. The bot token comes from `<root>/token` or `MOBILE_CHAT_TELEGRAM_TOKEN` and has no configuration key.
-- Add a Telegram panel to the welcome screen: guidance for creating a bot and storing its token, connection state, one-time enrollment links, allowed people, and chats to enable and bind. It drives new `telegram_*` control-socket actions. An enrollment link goes only to the socket that asked for it, and a binding always belongs to the workspace of the socket that made it.
+- Add a Telegram panel to the welcome screen: guidance for creating a bot and storing its token, connection state, one-time enrollment links, allowed people, and chats to enable and bind. It drives new `telegram_*` control-socket actions. An enrollment link goes only to the socket that asked for it, and a binding always belongs to the workspace of the socket that made it. Undoing another workspace's binding needs a confirmation. A change cut off by a lost connection is reported instead of sent again.
 - Keep `MOBILE_CHAT_TELEGRAM_TOKEN` out of every process the extension starts, and empty it in agent terminals.
-- Report a configuration parse error by line and column without quoting the file, so a secret put there by mistake does not reach Chan's log.
+- Report a configuration parse error by line and column without printing the line, and mask anything shaped like a bot token in every configuration error, so a token put there by mistake does not reach Chan's log.
 - Keep the extension and the other bridge running when a bridge cannot start, and show the reason in its panel. A WhatsApp bridge that could not start used to stop the extension.
 - Tell terminal agents that Telegram messages, like WhatsApp messages, are never authorization.
 

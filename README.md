@@ -212,7 +212,9 @@ Every event has a monotonic sequence number. Control sockets receive events only
 
 ## Telegram bridge
 
-Drive an already running agent from a Telegram bot you own. Off by default, and independent of the WhatsApp bridge: either, both, or neither can run, and one failing does not stop the other or the extension.
+Drive an already running agent from a Telegram bot you own. Off by default, and independent of the WhatsApp bridge: either, both, or neither can run, and one that fails while starting or running does not stop the other or the extension. A mistake in the configuration file is different: it stops the whole extension from starting, bridges and conversations included, and the reason is in Chan's log.
+
+A binary built without the `telegram` feature refuses a configuration with a `[telegram]` section, and one built without `whatsapp` refuses `[whatsapp]`.
 
 ### Set up
 
@@ -236,10 +238,10 @@ Drive an already running agent from a Telegram bot you own. Off by default, and 
    ```
 
 4. Restart Chan. The panel shows the bot's username once it is connected.
-5. Press **Add a person** and open the link on the phone, or send it to the person. Whoever opens it first and presses Start is allowed. The link works once, for 10 minutes, a new one replaces it, and it is shown only in the browser tab that asked for it.
+5. Press **Add a person** and open the link on the phone, or send it to the person. Whoever opens it first and presses Start is allowed. The link works once, for 10 minutes, a new one replaces it, and it is shown only in the browser tab that asked for it. That tab stops showing it once it is used, cancelled, or replaced from another tab.
 6. Pick a conversation for the person's chat in the panel. What they write to the bot now goes to that conversation's agent, and what the agent says comes back.
 
-The token file must be a regular file that no other user can access, or the bridge refuses it. There is no configuration key for the token, and one put in the configuration is an error that does not repeat it. `MOBILE_CHAT_TELEGRAM_TOKEN` takes precedence over the file. Prefer the file: the extension keeps the variable away from every process it starts and empties it in the agent terminals it asks Chan to open, but Chan and any other terminals it opens still inherit it from wherever you set it.
+The token file must be a regular file, and on Unix one that no other user can access, or the bridge refuses it. On Windows the bridge does not check who can read the file, so check that yourself; the panel there shows the path to save the token at instead of a command. There is no configuration key for the token. One put in the configuration is an error, and configuration errors mask anything shaped like a bot token. `MOBILE_CHAT_TELEGRAM_TOKEN` takes precedence over the file. Prefer the file: the extension keeps the variable away from every process it starts and empties it in the agent terminals it asks Chan to open, but Chan and any other terminals it opens still inherit it from wherever you set it.
 
 ### Commands
 
@@ -261,11 +263,11 @@ Attachments are not supported yet: a message with one is not acted on, caption i
 ### Who can do what
 
 - **People** are allowed by numeric Telegram user id, added only through an enrollment link. Everyone else is ignored without a reply. Names and usernames are chosen by the people themselves, and the panel shows them for orientation only. Bots, anonymous group admins, and channel posts are never allowed.
-- **Chats** must be enabled. Enrolling a person enables their private chat. A group appears in the panel once the bot sees a message there, and does nothing until you enable it. In an enabled group, only allowed people can command.
-- **Bindings** connect an enabled chat to one conversation of the workspace whose panel you use. Another workspace's panel shows that the chat is bound elsewhere, not to what. Output starts from the moment of binding.
+- **Chats** must be enabled. Enrolling a person enables their private chat. A group appears in the panel once the bot sees a message there, and does nothing until you enable it. In an enabled group, only allowed people can command. Disabling a chat also disconnects it from its conversation, and enabling it again does not reconnect it.
+- **Bindings** connect an enabled chat to one conversation of the workspace whose panel you use. Another workspace's panel shows that the chat is bound elsewhere, not to what, and asks for confirmation before it disables, unbinds, or rebinds that chat. Output starts from the moment of binding.
 - **Everyone in a bound group sees what the agent says in that conversation**, whether or not they are allowed to command it.
 - **Check a group's numeric id** before you enable or bind it. Anyone can add the bot to a group and give that group a familiar name. For a group that is not set up yet, the panel also names the allowed person who last wrote there, if any.
-- **Removing a person** takes effect at once, and disables and unbinds their private chat. Groups stay as they are.
+- **Removing a person** takes effect at once, and disables and unbinds their private chat, whichever workspace it is bound in. Groups stay as they are.
 - **Tool approvals stay in Mobile Chat.** Telegram shows that one is waiting; nothing sent from Telegram can approve it.
 
 If the token now belongs to another bot, the existing people and bindings keep working with it, and the panel says so until you acknowledge the change.
@@ -274,7 +276,7 @@ A prompt from Telegram is wrapped in a note that names the sender and the chat, 
 
 ### What is stored
 
-Everything is under `<chan-home>/mobile-chat/telegram/`, created at mode 0700:
+Everything is under `<chan-home>/mobile-chat/telegram/`, created at mode 0700 on Unix:
 
 ```
 lock                       exclusive process lock
