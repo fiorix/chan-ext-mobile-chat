@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -727,9 +727,17 @@ fn poll(
                 if updates.blocking_send(Err(error)).is_err() || fatal {
                     return;
                 }
-                // Nothing is outstanding here, so this only waits.
-                if confirmed.recv_timeout(delay) == Err(std_mpsc::RecvTimeoutError::Disconnected) {
-                    return;
+                // Nothing is outstanding here, so a confirmation is surplus
+                // and must not shorten the wait. Measured by elapsed time,
+                // since adding a delay chosen by the server to an `Instant`
+                // could overflow.
+                let failed_at = Instant::now();
+                loop {
+                    match confirmed.recv_timeout(delay.saturating_sub(failed_at.elapsed())) {
+                        Ok(_) => {}
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
                 }
                 backoff = (backoff * 2).min(config.retry_max);
                 continue;
@@ -760,7 +768,6 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::time::Instant;
 
     const TOKEN: &str = "123456:TEST-secret_part";
     const SECRET: &str = "TEST-secret_part";
@@ -1325,6 +1332,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn surplus_confirmations_do_not_shorten_the_retry_delay() {
+        let server = FakeServer::new(vec![failed(500, "Internal", json!({})), Reply::Hang]);
+        let delay = Duration::from_millis(200);
+        let config = PollConfig {
+            retry_min: delay,
+            ..quick()
+        };
+        let started = Instant::now();
+        let mut poller = Poller::spawn(server.client(), config).unwrap();
+        for _ in 0..3 {
+            poller.confirm(99);
+        }
+        assert!(next(&mut poller).await.unwrap().is_err());
+        server.request();
+        server.request();
+        assert!(started.elapsed() >= delay, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
     async fn a_refused_token_ends_polling() {
         let server = FakeServer::new(vec![
             failed(409, "Conflict", json!({})),
@@ -1378,6 +1404,7 @@ mod tests {
             let thread =
                 std::thread::spawn(move || poll(&client, &config, &update_tx, &confirmed_rx));
             assert!(updates.blocking_recv().is_some());
+            confirmed.send(99).unwrap();
             drop((updates, confirmed));
             let started = Instant::now();
             thread.join().unwrap();
