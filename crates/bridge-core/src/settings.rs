@@ -63,22 +63,63 @@ pub struct ForwardCursor {
 /// A question that went out to a chat, so that an answer can be matched to
 /// what its sender has seen.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredQuestion")]
 pub struct DeliveredQuestion {
     pub entry: String,
     pub owner: String,
     pub conversation: String,
     /// The service's ids of the messages it went out as.
     pub messages: Vec<String>,
-    /// Unix time by which all of it was there; `None` while parts are missing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub complete_at: Option<i64>,
+    /// Which of them end it, with the options and how to answer. Empty while
+    /// parts are missing; more than one if it was sent again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last: Vec<String>,
+}
+
+/// What a [`DeliveredQuestion`] is read from.
+#[derive(Deserialize)]
+struct StoredQuestion {
+    entry: String,
+    owner: String,
+    conversation: String,
+    messages: Vec<String>,
+    #[serde(default)]
+    last: Vec<String>,
+    /// Written instead of `last` by earlier builds, once all parts were sent.
+    #[serde(default)]
+    complete_at: Option<i64>,
+}
+
+impl From<StoredQuestion> for DeliveredQuestion {
+    fn from(stored: StoredQuestion) -> Self {
+        let mut last = stored.last;
+        if last.is_empty() && stored.complete_at.is_some() {
+            last.extend(stored.messages.last().cloned());
+        }
+        DeliveredQuestion {
+            entry: stored.entry,
+            owner: stored.owner,
+            conversation: stored.conversation,
+            messages: stored.messages,
+            last,
+        }
+    }
 }
 
 impl DeliveredQuestion {
     pub fn is_from(&self, owner: &str, conversation: &str) -> bool {
         self.owner == owner && self.conversation == conversation
     }
+
+    /// Whether all of it was sent.
+    pub fn is_complete(&self) -> bool {
+        !self.last.is_empty()
+    }
 }
+
+/// How long an unreadable settings file is overlooked. Editors that do not
+/// replace a file whole leave it cut short for a moment.
+const UNREADABLE_GRACE: Duration = Duration::from_secs(3);
 
 /// How many delivered questions a chat remembers.
 const MAX_QUESTIONS: usize = 64;
@@ -125,7 +166,7 @@ pub struct ChatSettings {
 
 /// A transport's `settings.json`: per-chat settings the core works on, plus
 /// whatever the transport keeps beside them, such as its access control.
-pub trait SettingsDoc: Serialize + DeserializeOwned + Send + 'static {
+pub trait SettingsDoc: Clone + Serialize + DeserializeOwned + Send + 'static {
     /// The only version this build reads and writes.
     const VERSION: u32;
 
@@ -277,6 +318,14 @@ impl<D: SettingsDoc> SettingsStore<D> {
         self.unreadable.as_ref()
     }
 
+    /// Why the settings cannot be relied on, if they cannot. The file may hold a
+    /// hand-made revocation that is not in force, so no command should run.
+    pub fn fault(&mut self) -> Option<String> {
+        self.unreadable()
+            .filter(|unreadable| unreadable.age() >= UNREADABLE_GRACE)
+            .map(|unreadable| unreadable.error.clone())
+    }
+
     /// Whether a change could be saved now. Check it before doing something
     /// that repeats if its outcome cannot be saved. After a failed save this
     /// tries again, which is the only way to know.
@@ -327,23 +376,22 @@ impl<D: SettingsDoc> SettingsStore<D> {
         saved
     }
 
-    /// Put back a document taken before a change that could not be saved. In
-    /// memory only; the file is read again at the next access.
-    pub fn restore(&mut self, settings: D) {
-        self.settings = settings;
-        self.mtime = None;
-        self.recorded.publish(&self.settings);
-    }
-
-    /// Change the document and save it when `change` returns true. Does
-    /// nothing but fail while the file is unreadable.
+    /// Change the document and save it when `change` returns true. If it cannot
+    /// be saved it is not made at all: access that would vanish at a restart
+    /// was not granted.
     pub fn update(&mut self, change: impl FnOnce(&mut D) -> bool) -> Result<()> {
         self.refresh();
         self.ensure_readable()?;
-        if change(&mut self.settings) {
-            self.save()?;
+        let before = self.settings.clone();
+        if !change(&mut self.settings) {
+            return Ok(());
         }
-        Ok(())
+        let saved = self.save();
+        if saved.is_err() {
+            self.settings = before;
+            self.recorded.publish(&self.settings);
+        }
+        saved
     }
 
     /// A copy of one chat's settings, if the jid is known.
@@ -383,21 +431,17 @@ impl<D: SettingsDoc> SettingsStore<D> {
         entry: Option<&str>,
         open: Vec<ForwardOpen>,
     ) -> Result<()> {
-        self.refresh();
-        self.ensure_readable()?;
-        let chat = self
-            .settings
-            .chats_mut()
-            .entry(jid.to_string())
-            .or_default();
-        chat.conversation = Some(conversation.to_string());
-        chat.owner = Some(owner.to_string());
-        chat.last_forwarded_entry = entry.map(ToString::to_string);
-        chat.forward_open = open;
-        chat.forward_pending.clear();
-        chat.forward_primed = true;
-        chat.binding_epoch = chat.binding_epoch.wrapping_add(1);
-        self.save()
+        self.update(|settings| {
+            let chat = settings.chats_mut().entry(jid.to_string()).or_default();
+            chat.conversation = Some(conversation.to_string());
+            chat.owner = Some(owner.to_string());
+            chat.last_forwarded_entry = entry.map(ToString::to_string);
+            chat.forward_open = open;
+            chat.forward_pending.clear();
+            chat.forward_primed = true;
+            chat.binding_epoch = chat.binding_epoch.wrapping_add(1);
+            true
+        })
     }
 
     /// Remove a binding and its forward cursor, if any; recording is untouched.
@@ -418,8 +462,8 @@ impl<D: SettingsDoc> SettingsStore<D> {
         })
     }
 
-    /// Remember that a message of a question went out, and with the last one
-    /// when: see [`DeliveredQuestion::complete_at`].
+    /// Remember that a message of a question went out, and whether it is the
+    /// `last` one.
     pub fn note_question(
         &mut self,
         jid: &str,
@@ -427,7 +471,7 @@ impl<D: SettingsDoc> SettingsStore<D> {
         conversation: &str,
         entry: &str,
         message: &str,
-        complete_at: Option<i64>,
+        last: bool,
     ) -> Result<()> {
         let jid = jid.to_string();
         let part = DeliveredQuestion {
@@ -435,7 +479,7 @@ impl<D: SettingsDoc> SettingsStore<D> {
             owner: owner.to_string(),
             conversation: conversation.to_string(),
             messages: vec![message.to_string()],
-            complete_at,
+            last: last.then(|| message.to_string()).into_iter().collect(),
         };
         self.update_regardless(move |settings| {
             let Some(chat) = settings.chats_mut().get_mut(&jid) else {
@@ -448,9 +492,8 @@ impl<D: SettingsDoc> SettingsStore<D> {
                 Some(known) => {
                     if !known.messages.contains(&part.messages[0]) {
                         known.messages.extend(part.messages.iter().cloned());
+                        known.last.extend(part.last.iter().cloned());
                     }
-                    // Sent again after a rebind, it was there all along.
-                    known.complete_at = known.complete_at.or(part.complete_at);
                 }
                 None => chat.questions.push(part.clone()),
             }
@@ -463,14 +506,11 @@ impl<D: SettingsDoc> SettingsStore<D> {
     /// Persist the last forwarded entry so a restart does not replay the
     /// transcript.
     pub fn set_last_forwarded_entry(&mut self, jid: &str, entry: &str) -> Result<()> {
-        self.refresh();
-        self.ensure_readable()?;
-        self.settings
-            .chats_mut()
-            .entry(jid.to_string())
-            .or_default()
-            .last_forwarded_entry = Some(entry.to_string());
-        self.save()
+        self.update(|settings| {
+            let chat = settings.chats_mut().entry(jid.to_string()).or_default();
+            chat.last_forwarded_entry = Some(entry.to_string());
+            true
+        })
     }
 
     /// The epoch of the chat's binding, when it is bound to this conversation.
@@ -532,14 +572,11 @@ impl<D: SettingsDoc> SettingsStore<D> {
 
     /// Record the chat's directory name in the jid index.
     pub fn set_dir(&mut self, jid: &str, dir: &str) -> Result<()> {
-        self.refresh();
-        self.ensure_readable()?;
-        self.settings
-            .chats_mut()
-            .entry(jid.to_string())
-            .or_default()
-            .dir = Some(dir.to_string());
-        self.save()
+        self.update(|settings| {
+            let chat = settings.chats_mut().entry(jid.to_string()).or_default();
+            chat.dir = Some(dir.to_string());
+            true
+        })
     }
 
     /// Reload from disk when the file's mtime changed. On a failure the
@@ -765,14 +802,29 @@ mod tests {
             .join(format!(".settings.json.tmp-{}", std::process::id()));
         fs::create_dir(&blocker).unwrap();
         store.ensure_writable().unwrap();
-        let before = store.get().clone();
         assert!(store.set_binding(JID, "c", "o").is_err());
-        store.restore(before);
         assert!(store.chat(JID).unwrap().conversation.is_none());
+        assert!(store.set_record("other", true).is_err());
+        assert!(!store.recorded().contains("other"));
+        assert!(store.set_dir(JID, "d").is_err());
+        assert!(store.set_last_forwarded_entry(JID, "e").is_err());
+        let chat = store.chat(JID).unwrap();
+        assert!(chat.dir.is_none() && chat.last_forwarded_entry.is_none());
+        let grant = |doc: &mut Settings| {
+            doc.chats.entry("new".into()).or_default().record = true;
+            true
+        };
+        assert!(store.update(grant).is_err());
+        assert!(store.chat("new").is_none());
+        assert!(store.set_record(JID, false).is_err());
+        assert!(!store.chat(JID).unwrap().record, "a withdrawal holds");
         assert!(store.clear_binding(JID).is_err());
         assert!(store.ensure_writable().is_err());
         fs::remove_dir(&blocker).unwrap();
         store.ensure_writable().unwrap();
+        let saved = on_disk(&dir);
+        assert!(!saved.chats[JID].record);
+        assert_eq!(saved.chats.len(), 1, "no refused grant comes back");
     }
 
     #[test]
@@ -780,16 +832,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = SettingsStore::new(path(&dir)).unwrap();
         store.set_record(JID, true).unwrap();
-        store.note_question(JID, "o", "c", "q", "m1", None).unwrap();
         store
-            .note_question(JID, "o", "c", "q", "m2", Some(7))
+            .note_question(JID, "o", "c", "q", "m1", false)
             .unwrap();
+        store.note_question(JID, "o", "c", "q", "m2", true).unwrap();
         store
-            .note_question(JID, "o", "c", "q", "m3", Some(9))
+            .note_question(JID, "o", "c", "q", "m3", false)
             .unwrap();
-        store
-            .note_question(JID, "o", "d", "q", "m4", Some(9))
-            .unwrap();
+        store.note_question(JID, "o", "d", "q", "m4", true).unwrap();
         store.clear_binding(JID).unwrap();
         let questions = SettingsStore::new(path(&dir))
             .unwrap()
@@ -798,20 +848,67 @@ mod tests {
             .questions;
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].messages, ["m1", "m2", "m3"]);
-        assert_eq!(questions[0].complete_at, Some(7));
+        assert_eq!(questions[0].last, ["m2"]);
+        assert!(!questions[0].is_from("o", "d") && questions[1].is_from("o", "d"));
         for n in 0..MAX_QUESTIONS {
             let entry = format!("n{n}");
             store
-                .note_question(JID, "o", "c", &entry, "m", None)
+                .note_question(JID, "o", "c", &entry, "m", false)
                 .unwrap();
         }
         let questions = store.chat(JID).unwrap().questions;
         assert_eq!(questions.len(), MAX_QUESTIONS);
         assert_eq!(questions[0].entry, "n0");
         store
-            .note_question("gone", "o", "c", "q", "m", None)
+            .note_question("gone", "o", "c", "q", "m", false)
             .unwrap();
         assert!(store.chat("gone").is_none());
+    }
+
+    #[test]
+    fn questions_written_by_earlier_builds_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            path(&dir),
+            r#"{"version":1,"chats":{"5511@s.whatsapp.net":{"questions":[
+                {"entry":"q1","owner":"o","conversation":"c","messages":["m1","m2"],"complete_at":7},
+                {"entry":"q2","owner":"o","conversation":"c","messages":["m3"]}
+            ]}}}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        for _ in 0..2 {
+            let questions = store.chat(JID).unwrap().questions;
+            assert_eq!(questions[0].last, ["m2"]);
+            assert_eq!(questions[1].messages, ["m3"]);
+            assert!(!questions[1].is_complete());
+            store.set_record(JID, true).unwrap();
+            store = SettingsStore::new(path(&dir)).unwrap();
+        }
+        assert!(
+            !fs::read_to_string(path(&dir))
+                .unwrap()
+                .contains("complete_at")
+        );
+    }
+
+    #[test]
+    fn a_broken_file_is_a_fault_unless_it_only_just_broke() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        store.set_record(JID, true).unwrap();
+        assert_eq!(store.fault(), None);
+        fs::write(path(&dir), "{").unwrap();
+        let written = |ago: Duration| {
+            let file = fs::File::options().write(true).open(path(&dir)).unwrap();
+            file.set_modified(SystemTime::now() - ago).unwrap();
+        };
+        written(Duration::from_secs(1));
+        assert_eq!(store.fault(), None);
+        written(UNREADABLE_GRACE);
+        assert!(store.fault().unwrap().contains("EOF"));
+        fs::remove_file(path(&dir)).unwrap();
+        assert_eq!(store.fault(), None);
     }
 
     #[test]

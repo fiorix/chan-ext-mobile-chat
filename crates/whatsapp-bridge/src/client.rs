@@ -7,8 +7,8 @@
 //! client, tests use a stub that records what would have been sent.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -22,10 +22,12 @@ use whatsapp_rust::types::events::{
     ConnectFailure, Disconnected, EventHandler, LoggedOut, PairError, PairSuccess, PairingQrCode,
     PairingQrCodesExhausted, SelfPushNameUpdated, TemporaryBan,
 };
+use whatsapp_rust::types::message::MessageSource;
 use whatsapp_rust::{ErrorChainExt, SendError};
 
 pub use bridge_core::sink::{ChatId, SendFailure, SendFailureKind, Sink};
 
+use crate::command::identity;
 use crate::inbound::InboundGate;
 use crate::pairing::LinkedAccount;
 
@@ -120,6 +122,40 @@ pub struct MediaDesc {
     pub download: MediaRef,
 }
 
+/// The message a quote names, from its `context_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotedId {
+    pub id: String,
+    /// Whether the quote says that this account wrote it, in this very chat.
+    /// Senders choose message ids, so an id alone can also name something else.
+    pub is_ours: bool,
+}
+
+/// The names of the linked account, as far as they are known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnAccount {
+    phone: Option<Jid>,
+    lid: Option<Jid>,
+}
+
+impl OwnAccount {
+    fn of(client: &Client) -> Self {
+        OwnAccount {
+            phone: client.pn(),
+            lid: client.lid(),
+        }
+    }
+
+    /// Whether a jid is this account on any device. An unreadable one is not.
+    fn is(&self, jid: &str) -> bool {
+        let Some(named) = identity(jid) else {
+            return false;
+        };
+        let mut own = [&self.phone, &self.lid].into_iter().flatten();
+        own.any(|own| identity(&own.to_non_ad_string()).as_ref() == Some(&named))
+    }
+}
+
 /// An inbound WhatsApp message converted to the bridge's own shape at the
 /// edge, so the routing and logging layers never touch whatsapp-rust types.
 #[derive(Debug, Clone)]
@@ -144,8 +180,8 @@ pub struct Inbound {
     /// [`MediaDesc::caption`], not here.
     pub text: String,
     pub media: Option<MediaDesc>,
-    /// Id of the quoted message, from `context_info.stanza_id`.
-    pub quoted_id: Option<String>,
+    /// The message this one replies to.
+    pub quoted_id: Option<QuotedId>,
     /// This message's event in the activity record, set by the inbound gate.
     /// Ids are chosen by the sender and can repeat; this cannot.
     pub activity_seq: Option<u64>,
@@ -207,7 +243,13 @@ pub enum Conversion {
 pub fn convert_event(event: &Event) -> Conversion {
     match event {
         Event::Messages(batch) => {
-            Conversion::Messages(batch.iter().filter_map(inbound_from).collect())
+            let account = OwnAccount::default();
+            let messages = batch.iter();
+            Conversion::Messages(
+                messages
+                    .filter_map(|message| inbound_from(message, &account))
+                    .collect(),
+            )
         }
         _ => match conn_event(event) {
             Some(conn) => Conversion::Conn(conn),
@@ -276,9 +318,13 @@ pub fn conn_event(event: &Event) -> Option<ConnEvent> {
 
 /// Convert one decrypted inbound message into the internal type; `None` for
 /// empty or unsupported bodies (wrapper-only stanzas with no content).
-pub fn inbound_from(inbound: &InboundMessage) -> Option<Inbound> {
+/// `account` is who quotes of this bridge's messages have to name.
+pub fn inbound_from(inbound: &InboundMessage, account: &OwnAccount) -> Option<Inbound> {
     let info = &inbound.info;
     let message = inbound.message.get_base_message();
+    let quoted_from = |context: &whatsapp_rust::buffa::MessageField<wa::ContextInfo>| {
+        quoted_from(context.as_option()?, &info.source, account)
+    };
 
     let mut kind = InboundKind::Text;
     let mut text = message.conversation.clone().unwrap_or_default();
@@ -290,8 +336,7 @@ pub fn inbound_from(inbound: &InboundMessage) -> Option<Inbound> {
     let mut quoted_id = message
         .extended_text_message
         .as_option()
-        .and_then(|ext| ext.context_info.as_option())
-        .and_then(|ctx| ctx.stanza_id.clone());
+        .and_then(|ext| quoted_from(&ext.context_info));
 
     let mut media = None;
     if let Some(image) = message.image_message.as_option() {
@@ -450,8 +495,37 @@ pub fn unhandled_from(inbound: &InboundMessage) -> Option<(Inbound, &'static str
     ))
 }
 
-fn quoted_from(ctx: &whatsapp_rust::buffa::MessageField<wa::ContextInfo>) -> Option<String> {
-    ctx.as_option().and_then(|ctx| ctx.stanza_id.clone())
+/// WhatsApp's clients name the author of what they quote in every kind of
+/// chat, and the chat only if it is another one. A quote without an author is
+/// therefore not taken for one of ours.
+fn quoted_from(
+    context: &wa::ContextInfo,
+    source: &MessageSource,
+    account: &OwnAccount,
+) -> Option<QuotedId> {
+    let id = context.stanza_id.clone()?;
+    let by_us = context
+        .participant
+        .as_deref()
+        .is_some_and(|author| account.is(author));
+    let is_here = context.remote_jid.as_deref().is_none_or(|chat| {
+        let Ok(jid) = chat.parse::<Jid>() else {
+            return false;
+        };
+        // A private chat has the name of either side, in either form.
+        let sides = [Some(&source.sender), source.sender_alt.as_ref()];
+        jid.is_same_chat_as(&source.chat)
+            || !source.is_group
+                && (account.is(chat)
+                    || sides
+                        .into_iter()
+                        .flatten()
+                        .any(|side| jid.is_same_chat_as(side)))
+    });
+    Some(QuotedId {
+        id,
+        is_ours: by_us && is_here,
+    })
 }
 
 fn media_desc(
@@ -591,13 +665,24 @@ fn http_client(call_timeout: Duration) -> UreqHttpClient {
 struct BridgeEvents {
     conn_tx: mpsc::UnboundedSender<ConnEvent>,
     gate: Arc<InboundGate>,
+    /// The client these come from, set before it runs. Weak, because the
+    /// client owns this handler.
+    client: Arc<OnceLock<Weak<Client>>>,
+}
+
+impl BridgeEvents {
+    fn account(&self) -> OwnAccount {
+        let client = self.client.get().and_then(Weak::upgrade);
+        client.map_or_else(OwnAccount::default, |client| OwnAccount::of(&client))
+    }
 }
 
 impl EventHandler for BridgeEvents {
     fn handle_event(&self, event: Arc<Event>) {
         if let Event::Messages(batch) = &*event {
+            let account = self.account();
             for message in batch.iter() {
-                match inbound_from(message) {
+                match inbound_from(message, &account) {
                     Some(inbound) => self.gate.admit(inbound),
                     None => {
                         if let Some((inbound, kind)) = unhandled_from(message) {
@@ -631,13 +716,19 @@ pub async fn connect(
         .to_str()
         .with_context(|| format!("session.db path is not UTF-8: {}", session_db.display()))?;
     let store = SqliteStore::new(url).await?;
+    let own_client = Arc::new(OnceLock::new());
     let bot = Bot::builder()
         .with_backend(store)
         .with_http_client(http_client(MEDIA_DOWNLOAD_TIMEOUT))
         .skip_history_sync()
-        .with_event_handler(BridgeEvents { conn_tx, gate })
+        .with_event_handler(BridgeEvents {
+            conn_tx,
+            gate,
+            client: own_client.clone(),
+        })
         .build()
         .await?;
+    let _ = own_client.set(Arc::downgrade(&bot.client()));
     let handle = bot.spawn();
     let client = handle.client();
     Ok(Connection { handle, client })
@@ -1017,7 +1108,11 @@ mod tests {
             conversation: Some("hello".to_string()),
             ..Default::default()
         };
-        assert!(!inbound_from(&as_inbound(body())).unwrap().is_offline);
+        assert!(
+            !inbound_from(&as_inbound(body()), &OwnAccount::default())
+                .unwrap()
+                .is_offline
+        );
         let offline = InboundMessage::builder()
             .message(Arc::new(body()))
             .info(Arc::new(MessageInfo {
@@ -1025,7 +1120,11 @@ mod tests {
                 ..message_info()
             }))
             .build();
-        assert!(inbound_from(&offline).unwrap().is_offline);
+        assert!(
+            inbound_from(&offline, &OwnAccount::default())
+                .unwrap()
+                .is_offline
+        );
     }
 
     #[test]
@@ -1480,6 +1579,7 @@ mod tests {
         let events = BridgeEvents {
             conn_tx,
             gate: gate.clone(),
+            client: Arc::default(),
         };
         let burst = crate::inbound::INBOUND_QUEUE_MESSAGES + 25;
         for n in 0..burst {
@@ -1554,7 +1654,8 @@ mod tests {
             conversation: Some("hello there".to_string()),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(message)).expect("a text message converts");
+        let inbound = inbound_from(&as_inbound(message), &OwnAccount::default())
+            .expect("a text message converts");
 
         assert_eq!(inbound.id, "3EB0FAKE");
         assert_eq!(inbound.chat, ChatId("12036300001@g.us".to_string()));
@@ -1584,10 +1685,125 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(message)).expect("extended text converts");
+        let inbound = inbound_from(&as_inbound(message), &OwnAccount::default())
+            .expect("extended text converts");
         assert_eq!(inbound.kind, InboundKind::Text);
         assert_eq!(inbound.text, "see this");
-        assert_eq!(inbound.quoted_id.as_deref(), Some("QUOTED1"));
+        assert_eq!(inbound.quoted_id.unwrap().id, "QUOTED1");
+    }
+
+    /// Whether a quote stating this author and chat is one of our message, in
+    /// a group or in a private chat with [`message_info`]'s sender.
+    fn quotes_us(author: Option<&str>, chat: Option<&str>, group: bool) -> bool {
+        let account = OwnAccount {
+            phone: Some("15550001111:3@s.whatsapp.net".parse().unwrap()),
+            lid: Some("99988877766655:3@lid".parse().unwrap()),
+        };
+        let message = wa::Message {
+            extended_text_message: buffa::MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("/agent 1".to_string()),
+                context_info: buffa::MessageField::some(wa::ContextInfo {
+                    stanza_id: Some("QUOTED1".to_string()),
+                    participant: author.map(ToString::to_string),
+                    remote_jid: chat.map(ToString::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut info = message_info();
+        if !group {
+            info.source.chat = info.source.sender.clone();
+            info.source.is_group = false;
+        }
+        let inbound = InboundMessage::builder()
+            .message(Arc::new(message))
+            .info(Arc::new(info))
+            .build();
+        let quoted = inbound_from(&inbound, &account).unwrap().quoted_id;
+        quoted.expect("a quote is kept either way").is_ours
+    }
+
+    #[test]
+    fn a_quote_is_ours_only_if_it_names_this_account_and_chat() {
+        const US: &str = "15550001111@s.whatsapp.net";
+        for group in [true, false] {
+            for author in [US, "15550001111:7@s.whatsapp.net", "99988877766655@lid"] {
+                assert!(quotes_us(Some(author), None, group), "{author}");
+            }
+            for author in [
+                None,
+                Some(""),
+                Some("not a jid"),
+                Some("15550001111"),
+                Some("447700900123@s.whatsapp.net"),
+                // The same digits, but not the same kind of name.
+                Some("15550001111@lid"),
+                Some("99988877766655@s.whatsapp.net"),
+            ] {
+                assert!(!quotes_us(author, None, group), "{author:?}");
+            }
+            for elsewhere in ["12036399999@g.us", "status@broadcast", "?"] {
+                assert!(!quotes_us(Some(US), Some(elsewhere), group), "{elsewhere}");
+            }
+        }
+        assert!(quotes_us(Some(US), Some("12036300001@g.us"), true));
+        for side in ["5511987654321@s.whatsapp.net", "12345678901234@lid", US] {
+            assert!(quotes_us(Some(US), Some(side), false), "{side}");
+            assert!(!quotes_us(Some(US), Some(side), true), "{side}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quotes_are_checked_against_the_linked_account() {
+        use whatsapp_rust::store::commands::DeviceCommand;
+        let dir = tempfile::tempdir().unwrap();
+        let (_bot, client) = offline_client(dir.path()).await;
+        let seen = Arc::new(std::sync::Mutex::new(crate::discovery::ChatRegistry::new()));
+        let (gate, _queue) = InboundGate::new(seen, Default::default());
+        let events = BridgeEvents {
+            conn_tx: mpsc::unbounded_channel().0,
+            gate: Arc::new(gate),
+            client: Arc::default(),
+        };
+        assert_eq!(events.account(), OwnAccount::default());
+        events.client.set(Arc::downgrade(&client)).unwrap();
+        assert_eq!(events.account(), OwnAccount::default(), "not linked yet");
+        let store = client.persistence_manager();
+        for (jid, lid) in [
+            ("15550001111:3@s.whatsapp.net", false),
+            ("999888777:3@lid", true),
+        ] {
+            assert!(!events.account().is(jid), "{jid}");
+            let named = Some(jid.parse().unwrap());
+            store
+                .process_command(match lid {
+                    true => DeviceCommand::SetLid(named),
+                    false => DeviceCommand::SetId(named),
+                })
+                .await;
+            assert!(events.account().is(jid), "{jid}");
+        }
+        assert!(!events.account().is("447700900123@s.whatsapp.net"));
+    }
+
+    /// What this library writes when it quotes, as WhatsApp Web does.
+    #[test]
+    fn an_ordinary_quote_names_its_author_in_every_kind_of_chat() {
+        for chat in ["12036300001@g.us", "5511987654321@s.whatsapp.net"] {
+            let chat: Jid = chat.parse().unwrap();
+            let author: Jid = "15550001111:3@s.whatsapp.net".parse().unwrap();
+            let context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+                "QUOTED1",
+                &author,
+                &chat,
+                &chat,
+                &wa::Message::default(),
+            );
+            assert_eq!(context.participant.as_deref(), Some(&*author.to_string()));
+            assert_eq!(context.remote_jid, None);
+        }
     }
 
     #[test]
@@ -1601,7 +1817,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(message)).expect("image converts");
+        let inbound =
+            inbound_from(&as_inbound(message), &OwnAccount::default()).expect("image converts");
 
         assert_eq!(inbound.kind, InboundKind::Image);
         assert!(
@@ -1626,7 +1843,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(voice)).expect("voice note converts");
+        let inbound =
+            inbound_from(&as_inbound(voice), &OwnAccount::default()).expect("voice note converts");
         assert_eq!(inbound.kind, InboundKind::Voice);
         assert_eq!(inbound.media.as_ref().unwrap().kind, MediaKind::Voice);
 
@@ -1637,7 +1855,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(audio)).expect("audio converts");
+        let inbound =
+            inbound_from(&as_inbound(audio), &OwnAccount::default()).expect("audio converts");
         assert_eq!(inbound.kind, InboundKind::Audio);
     }
 
@@ -1652,7 +1871,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(message)).expect("document converts");
+        let inbound =
+            inbound_from(&as_inbound(message), &OwnAccount::default()).expect("document converts");
         assert_eq!(inbound.kind, InboundKind::Document);
         let media = inbound.media.expect("media descriptor present");
         assert_eq!(media.file_name.as_deref(), Some("report.pdf"));
@@ -1668,14 +1888,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(message)).expect("reaction converts");
+        let inbound =
+            inbound_from(&as_inbound(message), &OwnAccount::default()).expect("reaction converts");
         assert_eq!(inbound.kind, InboundKind::Reaction);
         assert_eq!(inbound.text, "\u{1F44D}");
     }
 
     #[test]
     fn inbound_skips_empty_and_wrapper_only_messages() {
-        let empty = inbound_from(&as_inbound(wa::Message::default()));
+        let empty = inbound_from(&as_inbound(wa::Message::default()), &OwnAccount::default());
         assert!(empty.is_none(), "an empty body must not convert");
 
         let wrapper = wa::Message {
@@ -1687,7 +1908,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let inbound = inbound_from(&as_inbound(wrapper)).expect("wrapper must unwrap");
+        let inbound = inbound_from(&as_inbound(wrapper), &OwnAccount::default())
+            .expect("wrapper must unwrap");
         assert_eq!(inbound.text, "inside");
     }
 }

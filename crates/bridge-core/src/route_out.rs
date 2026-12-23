@@ -21,6 +21,11 @@
 //! itself counts against an entry: one refused repeatedly is skipped and noted
 //! in the chat log so it cannot block later replies, while outages, timeouts,
 //! and unknown errors retry for as long as they last.
+//!
+//! A question settled before its turn is not sent. It asks nothing of anyone
+//! any more, and one that arrives late looks like one that can be answered. The
+//! agent's next reply says what became of it. The turn can come long after the
+//! conversation was read, so it is read again before each message of a question.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,11 +36,10 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::answer::LOCAL_CLOCK_MARGIN_SECS;
 use crate::host::{EntryView, Host, QuestionStatus, Resolved};
 use crate::ids::{fingerprint, new_id};
 use crate::settings::{ForwardCursor, ForwardOpen, ForwardPending, SettingsDoc, SettingsStore};
-use crate::sink::{ChatId, Outgoing, QuestionPrompt, SendFailure, SendFailureKind, Sent, Sink};
+use crate::sink::{ChatId, Outgoing, QuestionPrompt, SendFailure, SendFailureKind, Sink};
 use crate::store::{ChatStore, LogRecord};
 use crate::transport::{Rendered, Transport};
 
@@ -110,10 +114,22 @@ struct Binding<'a> {
 /// How delivering one entry ended, short of an error to retry.
 enum Delivery {
     Sent,
-    /// Given up on after repeated failures; the cursor moves past it.
+    /// Given up on after repeated failures, or a question that needs no answer
+    /// any more; the cursor moves past it.
     Skipped,
+    /// The conversation could not be read again, or shows another text now.
+    /// Leave the entry to the next pass.
+    Later,
     /// The chat was rebound; this forwarder must stop.
     Rebound,
+}
+
+/// What a second look at a question found.
+enum QuestionNow {
+    Same,
+    /// Answered or cancelled, wherever that happened.
+    Settled,
+    Unknown,
 }
 
 /// Capped exponential delay between retries of a failing pass.
@@ -274,7 +290,7 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 match self.deliver(binding, entry, &mut cursor).await? {
                     Delivery::Sent => forwarded += 1,
                     Delivery::Skipped => {}
-                    Delivery::Rebound => return Ok(forwarded),
+                    Delivery::Rebound | Delivery::Later => return Ok(forwarded),
                 }
             }
             cursor.open.remove(slot);
@@ -294,7 +310,7 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                         delivered = true;
                     }
                     Delivery::Skipped => {}
-                    Delivery::Rebound => return Ok(forwarded),
+                    Delivery::Rebound | Delivery::Later => return Ok(forwarded),
                 }
             }
             cursor.entry = Some(entry.id.clone());
@@ -402,6 +418,17 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
             if self.wait_ready(binding, &entry.id).await? {
                 state.failures = 0;
             }
+            if entry.kind == "question" {
+                match self.question_now(binding, entry).await {
+                    QuestionNow::Same => {}
+                    QuestionNow::Settled => {
+                        self.observer.clear_blocked(binding.jid);
+                        return Ok(Delivery::Skipped);
+                    }
+                    // What went out of it so far was saved as it did.
+                    QuestionNow::Unknown => return Ok(Delivery::Later),
+                }
+            }
             // A message whose position cannot be saved would be sent again.
             self.settings.lock().await.ensure_writable()?;
             if !self.still_bound(binding).await {
@@ -414,9 +441,8 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                 question: prompt.filter(|_| last),
             };
             match self.sink.send_rendered(&chat, message).await {
-                Ok(Sent { id, at }) => {
+                Ok(id) => {
                     if prompt.is_some() {
-                        let complete_at = last.then(|| at.unwrap_or_else(local_delivery_time));
                         // On a failure it stays in memory, and the cursor's own
                         // save reports it.
                         let _ = self.settings.lock().await.note_question(
@@ -425,7 +451,7 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
                             binding.conversation,
                             &entry.id,
                             &id,
-                            complete_at,
+                            last,
                         );
                     }
                     self.log_sent(
@@ -493,6 +519,19 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
             }
         }
         Ok(Delivery::Sent)
+    }
+
+    /// Whether a question about to be sent is still the one to send.
+    async fn question_now(&self, binding: Binding<'_>, entry: &EntryView) -> QuestionNow {
+        let resolved = self.host.resolve(binding.owner, binding.conversation).await;
+        let Resolved::Found(view) = resolved else {
+            return QuestionNow::Unknown;
+        };
+        match view.entries.iter().find(|now| now.id == entry.id) {
+            Some(now) if is_settled(now) => QuestionNow::Settled,
+            Some(now) if now == entry => QuestionNow::Same,
+            _ => QuestionNow::Unknown,
+        }
     }
 
     fn note(
@@ -666,10 +705,9 @@ impl<T: Transport, S: Sink> Forwarder<T, S> {
     }
 }
 
-/// When a message just sent was there for sure, by a service's clock that may
-/// be a little behind this one.
-fn local_delivery_time() -> i64 {
-    chrono::Utc::now().timestamp() + LOCAL_CLOCK_MARGIN_SECS
+fn is_settled(entry: &EntryView) -> bool {
+    let question = entry.question.as_ref();
+    question.is_some_and(|question| question.status != QuestionStatus::Pending)
 }
 
 /// The question an entry still needs answered, for its last message.
@@ -2242,17 +2280,19 @@ mod tests {
         let known = |chat: Option<crate::settings::ChatSettings>| chat.unwrap().questions;
         let partly = known(fixture.settings.lock().await.chat(JID));
         assert_eq!(partly.len(), 1, "the plain reply is not one");
-        assert_eq!((partly[0].messages.len(), partly[0].complete_at), (1, None));
+        assert_eq!(
+            (partly[0].messages.len(), partly[0].is_complete()),
+            (1, false)
+        );
 
         fixture.sink.fail_after(None);
-        let before = chrono::Utc::now().timestamp();
         forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
         let mut reopened = SettingsStore::new(fixture.settings_path.clone()).unwrap();
         let questions = known(reopened.chat(JID));
         assert_eq!(questions[0].entry, "q1");
         assert!(questions[0].is_from(OWNER, CONV));
         assert_eq!(questions[0].messages.len(), 2);
-        assert!(questions[0].complete_at.unwrap() >= before + LOCAL_CLOCK_MARGIN_SECS);
+        assert_eq!(questions[0].last, questions[0].messages[1..]);
     }
 
     #[tokio::test]
@@ -2612,7 +2652,7 @@ mod tests {
             panic!("forwarded entries go through send_rendered")
         }
 
-        async fn send_rendered(&self, _chat: &ChatId, message: Outgoing<'_>) -> Result<Sent> {
+        async fn send_rendered(&self, _chat: &ChatId, message: Outgoing<'_>) -> Result<String> {
             *self.attempts.lock().unwrap() += 1;
             if let Some(delay) = *self.retry_after.lock().unwrap() {
                 return Err(SendFailure::new(SendFailureKind::Unknown, "slow down")
@@ -2625,7 +2665,7 @@ mod tests {
                     .question
                     .map(|question| (question.entry.to_string(), question.options.to_vec())),
             );
-            Ok(format!("id-{}", sent.len()).into())
+            Ok(format!("id-{}", sent.len()))
         }
     }
 
@@ -2654,12 +2694,82 @@ mod tests {
         ]));
         let sink = Arc::new(RenderedSink::default());
         let forwarder = rendered_forwarder(&fixture, &sink);
-        assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 3);
+        assert_eq!(forwarder.forward_once(JID, OWNER, CONV).await.unwrap(), 2);
         let asked = (
             "q1".to_string(),
             vec!["Local".to_string(), "Remote".to_string()],
         );
-        assert_eq!(*sink.sent.lock().unwrap(), [None, None, Some(asked), None]);
+        assert_eq!(*sink.sent.lock().unwrap(), [None, None, Some(asked)]);
+        let chat = fixture.settings.lock().await.chat(JID).unwrap();
+        let mark = chat.last_forwarded_entry;
+        assert_eq!(mark.as_deref(), Some("q2"), "the settled one is passed");
+    }
+
+    fn settle(fixture: &Fixture, id: &str) {
+        let mut conversations = fixture.host.conversations.lock().unwrap();
+        for conversation in conversations.values_mut() {
+            for entry in &mut conversation.view.entries {
+                if let Some(question) = entry.question.as_mut().filter(|_| entry.id == id) {
+                    question.status = QuestionStatus::Answered;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_settled_after_a_failed_send_is_dropped() {
+        for sent_parts in [0, 1] {
+            let fixture = fixture(true);
+            fixture.host.bind(view(vec![
+                question("q1", &"word ".repeat(1200), &["Yes"]),
+                entry("m1", "reply", "done"),
+            ]));
+            fixture.sink.fail_after(Some(sent_parts));
+            let forwarder = fixture.forwarder();
+            assert!(forwarder.forward_once(JID, OWNER, CONV).await.is_err());
+            settle(&fixture, "q1");
+            fixture.sink.fail_after(None);
+            forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
+            let bodies = fixture.sink.bodies();
+            assert_eq!(bodies.len(), sent_parts + 1);
+            assert_eq!(bodies[sent_parts], "done", "it does not block the rest");
+            let chat = fixture.settings.lock().await.chat(JID).unwrap();
+            assert_eq!(chat.last_forwarded_entry.as_deref(), Some("m1"));
+            assert!(chat.forward_pending.is_empty());
+        }
+    }
+
+    /// Waiting for the client can take longer than answering in the web UI.
+    #[tokio::test]
+    async fn a_question_settled_while_a_send_waits_is_dropped() {
+        for change in ["settled", "gone", "reworded"] {
+            let fixture = fixture(true);
+            fixture
+                .host
+                .bind(view(vec![question("q1", "Now?", &["Yes"])]));
+            let sink = Arc::new(ParkedSink {
+                gate: Notify::new(),
+                parked: Notify::new(),
+                sent: StdMutex::default(),
+            });
+            let forwarder = Arc::new(parked_forwarder(&fixture, &sink));
+            let pass = {
+                let forwarder = forwarder.clone();
+                tokio::spawn(async move { forwarder.forward_once(JID, OWNER, CONV).await })
+            };
+            sink.parked.notified().await;
+            match change {
+                "settled" => settle(&fixture, "q1"),
+                "gone" => fixture.host.conversations.lock().unwrap().clear(),
+                _ => fixture.host.set_kind("q1", "question", Some("Never?")),
+            }
+            sink.gate.notify_one();
+            assert_eq!(pass.await.unwrap().unwrap(), 0, "{change}");
+            assert!(sink.sent.lock().unwrap().is_empty(), "{change}");
+            let chat = fixture.settings.lock().await.chat(JID).unwrap();
+            let passed = chat.last_forwarded_entry.is_some();
+            assert_eq!(passed, change == "settled", "{change}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

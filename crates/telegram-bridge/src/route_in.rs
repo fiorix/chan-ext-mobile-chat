@@ -9,17 +9,20 @@
 //! the conversation is touched, since the operator can revoke in between.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bridge_core::answer::{
-    self, BoundChat, REPLY_NOTHING_TO_CANCEL, REPLY_SETTLED, Target, one_line, questions,
+    self, BoundChat, Picked, REPLY_EARLIER_PART, REPLY_NOTHING_TO_CANCEL, REPLY_SETTLED, Target,
+    one_line, questions,
 };
 use bridge_core::command::{
-    self, AutoReplyGate, Command, REPLY_NO_AGENT, REPLY_UNBOUND, command_refusal,
+    self, AutoReplyGate, Command, REPLY_NO_AGENT, REPLY_SETTINGS, REPLY_UNBOUND, command_refusal,
 };
 use bridge_core::host::{ConversationView, EntryView, QuestionStatus, Resolved, SendRequest};
 use bridge_core::ids::{fingerprint, new_id};
+use bridge_core::replies::{Replies, Tries};
+use bridge_core::sink::{SendFailure, SendFailureKind};
 use bridge_core::store::{ChatDir, LogRecord};
 use bridge_core::transport::Transport;
 use tokio::sync::Mutex;
@@ -31,24 +34,25 @@ use crate::outbound::TelegramSink;
 use crate::settings::is_real_user;
 use crate::transport::{Telegram, parse_callback, question_tag};
 
-/// How long a reply may take before the router moves on to the next update.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often to try to answer a tap in place. Telegram soon refuses, and then
+/// a message has to do.
+const TAP_TRIES: usize = 2;
 
 /// Telegram's limit on the text answering a tap.
 const TAP_TEXT_CHARS: usize = 200;
 
 const REPLY_HELP: &str = "Send a message to prompt the agent. To answer its question, tap an \
-option or reply to the question. /status shows what it is doing and /cancel dismisses its question.";
+option or reply to the question's last message; reply with /cancel to dismiss it. /status shows what \
+the agent is doing.";
 const REPLY_MEDIA: &str =
     "Attachments are not supported yet, so this one was ignored, caption included. Send text.";
-/// For [`Target::Unclear`].
-pub(crate) const REPLY_UNCLEAR: &str = "It is not clear which question you mean, so nothing was sent. Tap an \
-option, or reply to the question's message.";
-pub(crate) const REPLY_UNCLEAR_GROUP: &str = "It is not clear which question you mean, so nothing was sent. \
-Tap an option, or reply to the question's message with /agent and your answer.";
+/// For [`Target::Unclear`]. Not every question has buttons.
+pub(crate) const REPLY_UNCLEAR: &str = "A question is waiting here, so nothing was sent. Reply to the \
+question's last message with your answer or /cancel, or tap one of its buttons if it has any.";
+pub(crate) const REPLY_UNCLEAR_GROUP: &str = "A question is waiting here, so nothing was sent. Reply \
+to the question's last message with /agent and your answer, or with /agent cancel, or tap one of its \
+buttons if it has any.";
 pub(crate) const REPLY_NOT_LOGGED: &str = "This message could not be logged, so it was not processed. Check the bridge, then send it again.";
-pub(crate) const REPLY_SETTINGS: &str = "The bridge cannot read its settings file, so nothing was sent. \
-Fix the file, then send this again.";
 const REPLY_ENROLLED: &str = "You can now use this bot. Once this chat is bound to a \
 conversation in Mobile Chat, what you write here goes to its agent.";
 
@@ -134,6 +138,7 @@ pub(crate) struct Router {
     sink: Arc<TelegramSink>,
     me: BotIdentity,
     gate: Mutex<AutoReplyGate>,
+    replies: Replies,
 }
 
 impl Router {
@@ -143,6 +148,7 @@ impl Router {
             sink,
             me,
             gate: Mutex::new(AutoReplyGate::new()),
+            replies: replies(),
         }
     }
 
@@ -248,7 +254,8 @@ impl Router {
             return Ok(());
         }
         if self.shared.settings_error().await.is_some() {
-            self.refuse(message, REPLY_SETTINGS).await;
+            self.reply(message.chat.id, Some(message), REPLY_SETTINGS)
+                .await;
             return Ok(());
         }
         match request {
@@ -362,6 +369,9 @@ impl Router {
             .still_permits(inbound.from, chat_id, &binding)
             .await
         {
+            if self.shared.settings_error().await.is_some() {
+                self.reply(chat_id, Some(message), REPLY_SETTINGS).await;
+            }
             return;
         }
         // What came of an answer is always said, in a group too: silence would
@@ -376,6 +386,7 @@ impl Router {
                 .await;
             }
             (_, Target::Settled) => return say(REPLY_SETTLED).await,
+            (_, Target::EarlierPart) => return say(REPLY_EARLIER_PART).await,
             (_, Target::Unclear) => {
                 return say(match message.chat.kind {
                     ChatKind::Private => REPLY_UNCLEAR,
@@ -392,9 +403,12 @@ impl Router {
                 (request(self.envelope(inbound, &text), None, false), None)
             }
             (Command::Text { text }, Target::Question(entry, question)) => {
-                let picked = answer::picked(&text, question);
-                let done = answer::answered(entry, picked.unwrap_or(&text));
-                let body = picked.map_or_else(|| self.envelope(inbound, &text), str::to_string);
+                let (body, shown) = match answer::picked(&text, question) {
+                    Picked::Ambiguous => return say(&answer::ambiguous(&text)).await,
+                    Picked::Option(option) => (option.to_string(), option),
+                    Picked::Text => (self.envelope(inbound, &text), text.as_str()),
+                };
+                let done = answer::answered(entry, shown);
                 (request(body, Some(entry), false), Some(done))
             }
         };
@@ -423,10 +437,8 @@ impl Router {
             owner: &binding.owner,
             conversation: &binding.conversation,
         };
-        // In a topic, every message that is no reply points at the topic.
         let quoted = message
             .reply_to
-            .filter(|id| !message.is_topic_message || message.thread_id != Some(*id))
             .map(|id| self.sink.message_key(message.chat.id, id));
         let mut delivered = {
             let mut settings = self.shared.settings.lock().await;
@@ -435,13 +447,7 @@ impl Router {
         };
         // The log also holds what an earlier bot sent.
         delivered.retain(|question| is_asked_by(self.me.id, question));
-        Ok(answer::target(
-            bound,
-            view,
-            &delivered,
-            quoted.as_deref(),
-            message.date,
-        ))
+        Ok(answer::target(bound, view, &delivered, quoted.as_deref()))
     }
 
     /// The framing everything typed gets before it reaches an agent that runs with
@@ -469,21 +475,49 @@ impl Router {
             Err(error) => (Tap::say(TAP_FAILED), Some(error)),
         };
         // Always answered: the button shows a spinner until then.
-        let id = query.id.clone();
-        let text = tap.text;
-        let answer = self
-            .sink
-            .call(move |client| client.answer_callback_query(&id, text.as_deref(), false));
-        let _ = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
+        let (id, sink) = (query.id.clone(), self.sink.clone());
+        let chat = query.message.as_ref().map(|message| &message.chat);
+        let instead = tap.text.clone().zip(chat).map(|(text, chat)| Reply {
+            shared: self.shared.clone(),
+            sink: self.sink.clone(),
+            chat_id: chat.id,
+            // In a group this points at the question.
+            reply_to: match chat.kind {
+                ChatKind::Private => None,
+                _ => query.message.as_ref().map(|message| message.message_id),
+            },
+            text,
+        });
+        self.replies
+            .run(|mut tries| async move {
+                let answer = || {
+                    let (id, text) = (id.clone(), tap.text.clone());
+                    sink.call_unless_paused(move |client| {
+                        client.answer_callback_query(&id, text.as_deref(), false)
+                    })
+                };
+                let answered = tries.send_up_to(TAP_TRIES, answer).await;
+                if let (Err(_), Some(instead)) = (answered, instead) {
+                    instead.send(&mut tries).await;
+                }
+            })
+            .await;
         if tap.remove_buttons
             && let Some(message) = &query.message
         {
             let (chat_id, message_id) = (message.chat.id, message.message_id);
-            let edit = self
-                .sink
-                .call(move |client| client.edit_message_reply_markup(chat_id, message_id, None));
-            // It fails when an earlier tap removed them.
-            let _ = tokio::time::timeout(REPLY_TIMEOUT, edit).await;
+            let sink = self.sink.clone();
+            self.replies
+                .run(|mut tries| async move {
+                    let edit = || {
+                        sink.call_unless_paused(move |client| {
+                            client.edit_message_reply_markup(chat_id, message_id, None)
+                        })
+                    };
+                    // It is refused when an earlier tap removed them.
+                    let _ = tries.send(edit).await;
+                })
+                .await;
         }
         failed.map_or(Ok(()), Err)
     }
@@ -549,7 +583,7 @@ impl Router {
         let send = request(option.clone(), Some(entry), false);
         Ok(
             match self.shared.host.send(owner, conversation, send).await {
-                Ok(()) => Tap::settled(&answer::answered(entry, option)),
+                Ok(()) => Tap::settled(&answer::answered_within(entry, option, TAP_TEXT_CHARS)),
                 Err(error) => Tap::say(&format!("{error:#}")),
             },
         )
@@ -629,38 +663,83 @@ impl Router {
         let reply_to = to
             .filter(|message| message.chat.kind != ChatKind::Private)
             .map(|message| message.message_id);
-        let sent = self.sink.reply(chat_id, text, reply_to);
-        let id = match tokio::time::timeout(REPLY_TIMEOUT, sent).await {
-            Ok(Ok(id)) => id,
-            Ok(Err(error)) => {
-                eprintln!("mobile-chat: telegram reply to {chat_id}: {error:#}");
-                return;
-            }
-            Err(_) => {
-                eprintln!("mobile-chat: telegram reply to {chat_id} timed out");
+        let reply = Reply {
+            shared: self.shared.clone(),
+            sink: self.sink.clone(),
+            chat_id,
+            reply_to,
+            text: text.to_string(),
+        };
+        self.replies
+            .run(|mut tries| async move { reply.send(&mut tries).await })
+            .await;
+    }
+}
+
+/// A direct reply on its way.
+struct Reply {
+    shared: Arc<Shared>,
+    sink: Arc<TelegramSink>,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: String,
+}
+
+impl Reply {
+    async fn send(self, tries: &mut Tries) {
+        let id = match tries.send(|| self.try_send()).await {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!(
+                    "mobile-chat: telegram reply to {} was not sent: {error:#}",
+                    self.chat_id
+                );
                 return;
             }
         };
         let (ts, ts_unix) = timestamp(self.shared.now());
+        let chat = self.chat_id.to_string();
         let record = LogRecord {
             ts,
             ts_unix,
             id,
-            chat: chat_id.to_string(),
-            sender: chat_id.to_string(),
+            chat: chat.clone(),
+            sender: chat.clone(),
             sender_lid: None,
             push_name: String::new(),
             from_me: true,
             kind: "text".to_string(),
-            text: Some(text.to_string()),
+            text: Some(self.text),
             media: None,
             quoted_id: None,
             origin: Some("agent".to_string()),
             conversation: None,
             entry: None,
         };
-        let _ = self.append(chat_id, &record).await;
+        let _ = self.shared.chats.lock().await.append(&chat, &record);
     }
+
+    async fn try_send(&self) -> Result<String> {
+        // A later try can come after access was withdrawn.
+        if !self.shared.is_enabled(self.chat_id).await {
+            let gone = SendFailure::new(SendFailureKind::Rejected, "the chat was disabled");
+            return Err(gone.into());
+        }
+        self.sink
+            .reply(self.chat_id, &self.text, self.reply_to)
+            .await
+    }
+}
+
+#[cfg(not(test))]
+fn replies() -> Replies {
+    Replies::default()
+}
+
+#[cfg(test)]
+fn replies() -> Replies {
+    const SOON: std::time::Duration = std::time::Duration::from_millis(20);
+    Replies::new(&[SOON; 4])
 }
 
 /// Whether this is a private chat with its own user, or a group.

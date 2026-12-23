@@ -231,6 +231,32 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_that_cannot_be_saved_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::new(path(&dir)).unwrap();
+        store.set_allow("447700900123", true).unwrap();
+        // A save goes through a temporary file, which cannot be created over a
+        // directory.
+        let blocker = format!(".settings.json.tmp-{}", std::process::id());
+        let blocker = dir.path().join(blocker);
+        fs::create_dir(&blocker).unwrap();
+        assert!(store.set_allow("447700900124", true).is_err());
+        assert!(store.trust_sender("447700900125", "125@lid").is_err());
+        assert!(store.record_lid("447700900123", "123@lid").is_err());
+        assert!(store.set_record("5511@s.whatsapp.net", true).is_err());
+        assert!(!store.recorded().contains("5511@s.whatsapp.net"));
+        let settings = store.get();
+        assert_eq!(settings.allow, ["447700900123"]);
+        assert!(settings.lids.is_empty() && settings.chats.is_empty());
+        assert!(store.set_allow("447700900123", false).is_err());
+        assert!(!store.allows_phone("447700900123"), "a withdrawal holds");
+        fs::remove_dir(&blocker).unwrap();
+        store.ensure_writable().unwrap();
+        let mut reopened = SettingsStore::new(path(&dir)).unwrap();
+        assert!(reopened.get().allow.is_empty());
+    }
+
+    #[test]
     fn defaults_when_missing_and_round_trip_when_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = SettingsStore::new(path(&dir)).unwrap();

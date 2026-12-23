@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::ids::new_id;
-use bridge_core::sink::{ChatId, Outgoing, SendFailure, SendFailureKind, Sent, Sink};
+use bridge_core::sink::{ChatId, Outgoing, SendFailure, SendFailureKind, Sink};
 use bridge_core::transport::Transport;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use crate::api::{ApiClient, ApiError, Format, OutgoingMessage, SentMessage};
+use crate::api::{ApiClient, ApiError, Format, OutgoingMessage};
 use crate::bot::Shared;
 use crate::telegram_text::MESSAGE_MAX_UTF16;
 use crate::transport::{Telegram, html_to_text, keyboard, question_tag};
@@ -64,6 +64,30 @@ impl TelegramSink {
         format!("{}:{chat_id}:{message_id}", self.bot_id)
     }
 
+    /// [`call`](Self::call), in the core's terms and not during a pause: that
+    /// fails at once and says how long is left of it.
+    pub(crate) async fn call_unless_paused<R: Send + 'static>(
+        &self,
+        call: impl FnOnce(&ApiClient) -> Result<R, ApiError> + Send + 'static,
+    ) -> Result<R> {
+        self.ensure_unpaused()?;
+        self.call(call)
+            .await
+            .map_err(|error| failure(&error).into())
+    }
+
+    fn ensure_unpaused(&self) -> Result<()> {
+        let until = *self.paused_until.borrow();
+        let left = until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        });
+        if left.is_zero() {
+            return Ok(());
+        }
+        let retry_after = Some(left);
+        Err(failure(&ApiError::RateLimited { retry_after }).into())
+    }
+
     /// Call the API, pausing the bot if it is rate limited.
     pub(crate) async fn call<R: Send + 'static>(
         &self,
@@ -94,39 +118,33 @@ impl TelegramSink {
         }
     }
 
-    /// Send plain text, answering `reply_to` when given.
+    /// Send plain text, answering `reply_to` when given. Fails at once during a
+    /// pause, saying how long is left of it.
     pub(crate) async fn reply(
         &self,
         chat_id: i64,
         text: &str,
         reply_to: Option<i64>,
     ) -> Result<String> {
-        self.unpaused().await;
+        self.ensure_unpaused()?;
         let mut message = OutgoingMessage::plain(chat_id, text);
         message.reply_to = reply_to;
         let sent = self.send(message).await;
-        Ok(self.finish(chat_id, sent).await?.id)
+        self.finish(chat_id, sent).await
     }
 
-    async fn send(&self, message: OutgoingMessage) -> Result<SentMessage, ApiError> {
-        self.call(move |client| client.send(&message)).await
+    async fn send(&self, message: OutgoingMessage) -> Result<i64, ApiError> {
+        self.call(move |client| client.send_message(&message)).await
     }
 
     /// The outcome of a send in the core's terms.
-    async fn finish(&self, chat_id: i64, sent: Result<SentMessage, ApiError>) -> Result<Sent> {
+    async fn finish(&self, chat_id: i64, sent: Result<i64, ApiError>) -> Result<String> {
         let error = match sent {
-            Ok(sent) => {
-                return Ok(Sent {
-                    id: self.message_key(chat_id, sent.message_id),
-                    at: sent.date,
-                });
-            }
+            Ok(message_id) => return Ok(self.message_key(chat_id, message_id)),
             // It was sent; only its number is unknown. An error here would
             // send it again.
             Err(ApiError::InvalidResponse(_)) => {
-                return Ok(self
-                    .message_key(chat_id, new_id(Telegram::ID_PREFIX))
-                    .into());
+                return Ok(self.message_key(chat_id, new_id(Telegram::ID_PREFIX)));
             }
             Err(error) => error,
         };
@@ -189,7 +207,7 @@ impl Sink for TelegramSink {
         self.reply(parse_chat(chat)?, text, None).await
     }
 
-    async fn send_rendered(&self, chat: &ChatId, message: Outgoing<'_>) -> Result<Sent> {
+    async fn send_rendered(&self, chat: &ChatId, message: Outgoing<'_>) -> Result<String> {
         let chat_id = parse_chat(chat)?;
         let mut outgoing = OutgoingMessage::html(chat_id, message.text);
         if let Some(question) = message.question {
@@ -281,8 +299,7 @@ mod tests {
             }),
         };
         let id = sink.send_rendered(&group(), question).await.unwrap();
-        assert!(id.id.starts_with("123456:-70:"), "{id:?}");
-        assert_eq!(id.at, Some(crate::testing::NOW - 10), "Telegram's time");
+        assert!(id.starts_with("123456:-70:"), "{id:?}");
         let sent = fake.calls("sendMessage");
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0]["parse_mode"], "HTML");
@@ -342,11 +359,10 @@ mod tests {
         let moment = Duration::from_millis(50);
         assert!(tokio::time::timeout(moment, sink.ready()).await.is_err());
         let other = ChatId("5".into());
-        assert!(
-            tokio::time::timeout(moment, sink.send_text(&other, "x"))
-                .await
-                .is_err()
-        );
+        // A reply is told how long is left, so that its retry can wait that out.
+        let error = sink.send_text(&other, "x").await.unwrap_err();
+        let left = SendFailure::retry_after_of(&error).unwrap();
+        assert!(!left.is_zero() && left < Duration::from_secs(1));
         assert_eq!(fake.calls("sendMessage").len(), 1, "other chats wait too");
         assert!(sink.ready().await.unwrap(), "and it ends");
         sink.send_text(&other, "x").await.unwrap();

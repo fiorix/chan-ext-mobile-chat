@@ -14,7 +14,8 @@
 //! in the in-memory [`ChatRegistry`] first, so a chat can be discovered and
 //! enabled while adding nothing to `settings.json` or `chats/`. Nothing here
 //! waits without a bound: media downloads, replies, and LID lookups all have
-//! timeouts, so a stalled client cannot hold up the queue behind them.
+//! timeouts, so a stalled client cannot hold up the queue behind them. A reply
+//! that fails is tried again in the background.
 
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -22,13 +23,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
-use bridge_core::answer::{self, BoundChat, REPLY_NOTHING_TO_CANCEL, REPLY_SETTLED};
+use bridge_core::answer::{
+    self, BoundChat, Picked, REPLY_EARLIER_PART, REPLY_NOTHING_TO_CANCEL, REPLY_SETTLED,
+};
 use bridge_core::ids::{fingerprint, new_id};
+use bridge_core::replies::{Replies, Tries};
+use bridge_core::sink::{SendFailure, SendFailureKind};
 use bridge_core::store::{ChatDir, LogRecord, MediaRecord};
 use bridge_core::transport::Transport;
 
 use crate::activity::{Activity, OutboundEvent, Outcome};
-use crate::client::{Inbound, MEDIA_DOWNLOAD_TIMEOUT, WaSink};
+use crate::client::{ChatId, Inbound, MEDIA_DOWNLOAD_TIMEOUT, WaSink};
 use crate::command::{self, AutoReplyGate, Command, Identity};
 use crate::discovery::ChatRegistry;
 use crate::media::{self, MediaInfo};
@@ -41,11 +46,8 @@ use crate::{BridgeConfig, ConversationView, EntryView, Host, Resolved, SendReque
 pub const UNTRUSTED_PREFIX: &str = "[WhatsApp] Untrusted message";
 
 /// For [`answer::Target::Unclear`]. There are no buttons here to tap instead.
-const REPLY_UNCLEAR: &str = "It is not clear which question you mean, so nothing was sent. Reply to \
-the question's message with /agent <your answer>, or with /agent cancel.";
-
-/// How long a reply may take before the router gives up on it.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const REPLY_UNCLEAR: &str = "A question is waiting here, so nothing was sent. Reply to the \
+question's last message with /agent <your answer>, or with /agent cancel.";
 
 /// How long one lookup in the library's LID mapping may take.
 const LID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -111,10 +113,11 @@ pub struct Router<S: WaSink> {
     host: Arc<dyn Host>,
     seen: Arc<StdMutex<ChatRegistry>>,
     activity: Arc<Activity>,
+    replies: Replies,
     clock: fn() -> i64,
 }
 
-impl<S: WaSink> Router<S> {
+impl<S: WaSink + 'static> Router<S> {
     pub fn new(
         settings: Arc<Mutex<SettingsStore>>,
         chats: Arc<Mutex<ChatStore>>,
@@ -132,6 +135,7 @@ impl<S: WaSink> Router<S> {
             host,
             seen: Arc::new(StdMutex::new(ChatRegistry::new())),
             activity: Arc::new(Activity::default()),
+            replies: Replies::default(),
             clock: || chrono::Utc::now().timestamp(),
         }
     }
@@ -296,9 +300,24 @@ impl<S: WaSink> Router<S> {
             self.auto_reply(inbound, refusal).await;
             return Ok(());
         }
+        if self.settings_unreadable(inbound).await {
+            return Ok(());
+        }
         self.dispatch(&chat_jid, &chat_settings, command, inbound, &dir)
             .await;
         Ok(())
+    }
+
+    /// Whether nothing may be run because the settings file cannot be read. If
+    /// so, the sender is told, every time: silence would read as success.
+    async fn settings_unreadable(&self, inbound: &Inbound) -> bool {
+        let Some(error) = self.settings.lock().await.fault() else {
+            return false;
+        };
+        self.note(inbound, Outcome::SettingsUnreadable, Some(&error));
+        self.reply(inbound, command::REPLY_SETTINGS, ReplyKind::Told)
+            .await;
+        true
     }
 
     /// Decide who this sender is before the allowlist reads the table. The
@@ -580,7 +599,7 @@ impl<S: WaSink> Router<S> {
         };
 
         if command == Command::Status {
-            return self.status_reply(jid, inbound, &view).await;
+            return self.status_reply(inbound, &view).await;
         }
         let target = Target {
             jid,
@@ -602,10 +621,12 @@ impl<S: WaSink> Router<S> {
         // would read as success.
         match (command, question) {
             (_, Chosen::Settled) => self.not_answered(&target, REPLY_SETTLED).await,
+            (_, Chosen::EarlierPart) => self.not_answered(&target, REPLY_EARLIER_PART).await,
             (_, Chosen::Unclear) => self.not_answered(&target, REPLY_UNCLEAR).await,
             (Command::Cancel, Chosen::NoQuestion) => {
                 self.note(inbound, Outcome::NothingToCancel, None);
-                self.reply(jid, None, None, REPLY_NOTHING_TO_CANCEL).await;
+                self.reply(inbound, REPLY_NOTHING_TO_CANCEL, ReplyKind::Told)
+                    .await;
             }
             (Command::Cancel, Chosen::Question(entry, _)) => {
                 // Shown in the conversation, and the host refuses an empty one.
@@ -618,12 +639,15 @@ impl<S: WaSink> Router<S> {
                 self.prompt(&target, &text).await;
             }
             (Command::Text { text }, Chosen::Question(entry, question)) => {
-                let picked = answer::picked(&text, question);
-                let done = answer::answered(entry, picked.unwrap_or(&text));
-                let body = match picked {
-                    Some(option) => option.to_string(),
-                    None => self.envelope(&target, &text).await,
+                let (body, shown) = match answer::picked(&text, question) {
+                    Picked::Ambiguous => {
+                        let reason = answer::ambiguous(&text);
+                        return self.not_answered(&target, &reason).await;
+                    }
+                    Picked::Option(option) => (option.to_string(), option),
+                    Picked::Text => (self.envelope(&target, &text).await, text.as_str()),
                 };
+                let done = answer::answered(entry, shown);
                 self.settle(&target, entry, body, false, &done).await;
             }
         }
@@ -641,32 +665,30 @@ impl<S: WaSink> Router<S> {
             owner: target.owner,
             conversation: target.conversation,
         };
-        let quoted = target.inbound.quoted_id.as_deref();
+        let quoted = target.inbound.quoted_id.as_ref();
+        let quoted = quoted.filter(|quoted| quoted.is_ours);
+        let quoted = quoted.map(|quoted| quoted.id.as_str());
         let delivered = {
             let mut settings = self.settings.lock().await;
             let mut chats = self.chats.lock().await;
             answer::delivered(&mut settings, &mut chats, bound, view, quoted)?
         };
-        let sent = target.inbound.timestamp_unix;
-        Ok(answer::target(bound, view, &delivered, quoted, sent))
+        Ok(answer::target(bound, view, &delivered, quoted))
     }
 
     async fn not_answered(&self, target: &Target<'_>, reason: &str) {
         self.note(target.inbound, Outcome::NotAnswered, Some(reason));
-        self.reply(target.jid, None, None, reason).await;
+        self.reply(target.inbound, reason, ReplyKind::Told).await;
     }
 
     /// `/agent status`: the bound conversation's title, phase, queue depth
     /// and pending question count.
-    async fn status_reply(&self, jid: &str, inbound: &Inbound, view: &ConversationView) {
+    async fn status_reply(&self, inbound: &Inbound, view: &ConversationView) {
         let text = format!(
             "*{}*\nPhase: {}\nQueue: {}\nPending questions: {}",
             view.title, view.phase, view.queue_depth, view.pending_questions
         );
-        match self.reply(jid, None, None, &text).await {
-            Some(_) => self.note(inbound, Outcome::StatusReplied, None),
-            None => self.note(inbound, Outcome::Failed, Some("status reply not sent")),
-        }
+        self.reply(inbound, &text, ReplyKind::Status).await;
     }
 
     /// `/agent <prompt>`: hand the framed text to the host with a fresh
@@ -680,6 +702,9 @@ impl<S: WaSink> Router<S> {
             question: None,
             cancel: false,
         };
+        if self.settings_unreadable(target.inbound).await {
+            return;
+        }
         let sent = self.host.send(target.owner, target.conversation, send);
         match sent.await {
             Ok(()) => self.note(target.inbound, Outcome::Dispatched, None),
@@ -727,6 +752,9 @@ impl<S: WaSink> Router<S> {
             question: Some(question.id.clone()),
             cancel,
         };
+        if self.settings_unreadable(target.inbound).await {
+            return;
+        }
         let sent = self.host.send(target.owner, target.conversation, send);
         let failed = sent.await.err().map(|error| format!("{error:#}"));
         let outcome = match (&failed, cancel) {
@@ -735,8 +763,8 @@ impl<S: WaSink> Router<S> {
             (None, false) => Outcome::Answered,
         };
         self.note(target.inbound, outcome, failed.as_deref());
-        self.reply(target.jid, None, None, failed.as_deref().unwrap_or(done))
-            .await;
+        let told = failed.as_deref().unwrap_or(done);
+        self.reply(target.inbound, told, ReplyKind::Told).await;
     }
 
     /// A debounced auto-reply, one per chat per 60 seconds, so a loop between
@@ -748,60 +776,126 @@ impl<S: WaSink> Router<S> {
         if !may_send {
             return;
         }
-        let id = self.reply(jid, None, None, text).await;
-        let outcome = if id.is_some() {
-            Outcome::AutoReply
-        } else {
-            Outcome::Failed
-        };
-        self.activity.outbound(
-            jid,
-            OutboundEvent {
-                outcome,
-                id,
-                entry: None,
-                in_reply_to: Some(inbound.id.clone()),
-                in_reply_to_seq: inbound.activity_seq,
-                attempt: None,
-                detail: Some(text.to_string()),
-            },
-        );
+        self.reply(inbound, text, ReplyKind::Auto).await;
     }
 
-    /// Send a reply through the sink and log it as bridge traffic so the log
-    /// is a complete transcript.
-    async fn reply(
-        &self,
-        jid: &str,
-        conversation: Option<&str>,
-        entry: Option<&str>,
-        text: &str,
-    ) -> Option<String> {
-        let chat = crate::client::ChatId(jid.to_string());
-        let sent = tokio::time::timeout(REPLY_TIMEOUT, self.sink.send_text(&chat, text)).await;
-        let Ok(Ok(id)) = sent else {
-            return None;
+    /// Answer a message in its chat.
+    async fn reply(&self, inbound: &Inbound, text: &str, kind: ReplyKind) {
+        let reply = Reply {
+            settings: self.settings.clone(),
+            chats: self.chats.clone(),
+            sink: self.sink.clone(),
+            activity: self.activity.clone(),
+            chat: inbound.chat.clone(),
+            in_reply_to: inbound.id.clone(),
+            in_reply_to_seq: inbound.activity_seq,
+            text: text.to_string(),
+            kind,
         };
+        self.replies
+            .run(|mut tries| async move { reply.send(&mut tries).await })
+            .await;
+    }
+}
+
+/// What a reply is, for how the activity record shows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    /// The message's own outcome is that it was answered.
+    Status,
+    Auto,
+    /// What came of an answer. Shown only when it is lost.
+    Told,
+}
+
+/// A reply on its way.
+struct Reply<S> {
+    settings: Arc<Mutex<SettingsStore>>,
+    chats: Arc<Mutex<ChatStore>>,
+    sink: Arc<S>,
+    activity: Arc<Activity>,
+    chat: ChatId,
+    in_reply_to: String,
+    in_reply_to_seq: Option<u64>,
+    text: String,
+    kind: ReplyKind,
+}
+
+impl<S: WaSink> Reply<S> {
+    /// Send it and log it as bridge traffic, so that the log is a complete
+    /// transcript.
+    async fn send(self, tries: &mut Tries) {
+        let sent = tries.send(|| self.try_send()).await;
+        if let Ok(id) = &sent {
+            self.log(id.clone()).await;
+        }
+        let jid = self.chat.0.as_str();
+        match (self.kind, &sent) {
+            (ReplyKind::Status, _) => {
+                let (outcome, detail) = match &sent {
+                    Ok(_) => (Outcome::StatusReplied, None),
+                    Err(_) => (Outcome::Failed, Some("status reply not sent")),
+                };
+                let seq = self.in_reply_to_seq;
+                self.activity
+                    .outcome(jid, &self.in_reply_to, seq, outcome, detail);
+            }
+            (ReplyKind::Told, Ok(_)) => {}
+            (ReplyKind::Auto, _) | (ReplyKind::Told, Err(_)) => {
+                let (outcome, detail) = match &sent {
+                    Ok(_) => (Outcome::AutoReply, self.text.clone()),
+                    Err(error) => (
+                        Outcome::Failed,
+                        format!("reply not sent ({error:#}): {}", self.text),
+                    ),
+                };
+                self.activity.outbound(
+                    jid,
+                    OutboundEvent {
+                        outcome,
+                        id: sent.ok(),
+                        entry: None,
+                        in_reply_to: Some(self.in_reply_to.clone()),
+                        in_reply_to_seq: self.in_reply_to_seq,
+                        attempt: None,
+                        detail: Some(detail),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn try_send(&self) -> Result<String> {
+        // A later try can come after the chat was disabled.
+        let chat = self.settings.lock().await.chat(&self.chat.0);
+        if !chat.is_some_and(|chat| chat.record) {
+            let gone = SendFailure::new(SendFailureKind::Rejected, "the chat was disabled");
+            return Err(gone.into());
+        }
+        self.sink.send_text(&self.chat, &self.text).await
+    }
+
+    async fn log(&self, id: String) {
+        let now = chrono::Utc::now();
+        let jid = self.chat.0.clone();
         let record = LogRecord {
-            ts: chrono::Utc::now().to_rfc3339(),
-            ts_unix: chrono::Utc::now().timestamp() as u64,
-            id: id.clone(),
-            chat: jid.to_string(),
-            sender: jid.to_string(),
+            ts: now.to_rfc3339(),
+            ts_unix: now.timestamp().max(0) as u64,
+            id,
+            chat: jid.clone(),
+            sender: jid.clone(),
             sender_lid: None,
             push_name: String::new(),
             from_me: true,
             kind: "text".to_string(),
-            text: Some(text.to_string()),
+            text: Some(self.text.clone()),
             media: None,
             quoted_id: None,
             origin: Some("agent".to_string()),
-            conversation: conversation.map(ToString::to_string),
-            entry: entry.map(ToString::to_string),
+            conversation: None,
+            entry: None,
         };
-        let mut chats = self.chats.lock().await;
-        let _ = chats.append(jid, &record);
-        Some(id)
+        let _ = self.chats.lock().await.append(&jid, &record);
     }
 }
 
@@ -820,7 +914,7 @@ fn log_record(inbound: &Inbound, _display_name: String) -> LogRecord {
         kind: kind_name(inbound.kind).to_string(),
         text: Some(inbound.text.clone()),
         media: None,
-        quoted_id: inbound.quoted_id.clone(),
+        quoted_id: inbound.quoted_id.as_ref().map(|quoted| quoted.id.clone()),
         origin: None,
         conversation: None,
         entry: None,
@@ -954,7 +1048,7 @@ pub(crate) async fn confirmed_lid_phone<S: WaSink>(sink: &S, lid: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{InboundKind, MediaRef};
+    use crate::client::{InboundKind, MediaRef, QuotedId};
     use crate::settings::Settings;
     use chrono::{TimeZone, Utc};
     use sha2::{Digest, Sha256};
@@ -993,6 +1087,9 @@ mod tests {
         /// Downloads write this far and then never finish.
         stall_download: StdMutex<bool>,
         stall_send: StdMutex<bool>,
+        /// How many of the next sends fail.
+        fail_sends: StdMutex<usize>,
+        attempts: StdMutex<usize>,
         stall_lookup: StdMutex<bool>,
         /// Lookups return an error, as with a store failure or a client down.
         fail_lookup: StdMutex<bool>,
@@ -1046,6 +1143,12 @@ mod tests {
         async fn send_text(&self, chat: &crate::client::ChatId, text: &str) -> Result<String> {
             if *self.stall_send.lock().unwrap() {
                 std::future::pending::<()>().await;
+            }
+            *self.attempts.lock().unwrap() += 1;
+            let mut failures = self.fail_sends.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                anyhow::bail!("the server had a problem");
             }
             let mut sent = self.sent.lock().unwrap();
             let id = format!("wa-msg-{}", sent.len());
@@ -1484,14 +1587,13 @@ mod tests {
         );
     }
 
-    const SENT_AT: i64 = 1_757_248_496;
-
-    /// Record that a question went out as `messages`, all of it by `at`.
-    async fn asked(fixture: &Fixture, entry: &str, messages: &[&str], at: i64) {
+    /// Record that all of a question went out as `messages`.
+    async fn asked(fixture: &Fixture, entry: &str, messages: &[&str]) {
         let mut settings = fixture.settings.lock().await;
-        for message in messages {
+        for (index, message) in messages.iter().enumerate() {
+            let last = index + 1 == messages.len();
             settings
-                .note_question(JID, OWNER, CONV, entry, message, Some(at))
+                .note_question(JID, OWNER, CONV, entry, message, last)
                 .unwrap();
         }
     }
@@ -1509,7 +1611,10 @@ mod tests {
 
     fn quoting(id: &str, text: &str, quoted: &str) -> Inbound {
         Inbound {
-            quoted_id: Some(quoted.to_string()),
+            quoted_id: Some(QuotedId {
+                id: quoted.to_string(),
+                is_ours: true,
+            }),
             ..inbound(id, text)
         }
     }
@@ -1521,14 +1626,15 @@ mod tests {
     #[tokio::test]
     async fn an_option_is_answered_bare_and_other_words_are_framed() {
         let fixture = bound_fixture(questions(&["q1"]));
-        asked(&fixture, "q1", &["m1"], SENT_AT - 1).await;
+        asked(&fixture, "q1", &["m1"]).await;
         for (id, text, bare) in [
             ("1", "/agent 1", Some("Local")),
             ("2", "/agent Remote", Some("Remote")),
             ("3", "/agent 9", None),
             ("4", "/agent deploy it", None),
         ] {
-            fixture.router.handle(&inbound(id, text)).await.unwrap();
+            let message = quoting(id, text, "m1");
+            fixture.router.handle(&message).await.unwrap();
             let send = fixture.host.sends().pop().unwrap().2;
             assert_eq!((send.question.as_deref(), send.cancel), (Some("q1"), false));
             let typed = text.strip_prefix("/agent ").unwrap();
@@ -1548,7 +1654,7 @@ mod tests {
         }
         fixture
             .router
-            .handle(&inbound("5", "/agent cancel"))
+            .handle(&quoting("5", "/agent cancel", "m1"))
             .await
             .unwrap();
         let send = fixture.host.sends().pop().unwrap().2;
@@ -1560,8 +1666,8 @@ mod tests {
     #[tokio::test]
     async fn several_questions_need_a_quote_of_one() {
         let fixture = bound_fixture(questions(&["q1", "q2"]));
-        asked(&fixture, "q1", &["m1"], SENT_AT - 9).await;
-        asked(&fixture, "q2", &["m2", "m3"], SENT_AT - 9).await;
+        asked(&fixture, "q1", &["m1"]).await;
+        asked(&fixture, "q2", &["m2", "m3"]).await;
         for (index, text) in ["/agent 1", "/agent yes", "/agent cancel"]
             .iter()
             .enumerate()
@@ -1574,9 +1680,11 @@ mod tests {
                 assert_eq!(last_reply(&fixture), REPLY_UNCLEAR);
             }
         }
+        let message = quoting("1", "/agent 1", "m2");
+        fixture.router.handle(&message).await.unwrap();
+        assert_eq!(last_reply(&fixture), REPLY_EARLIER_PART);
         assert!(fixture.host.sends().is_empty());
         for (id, text, quoted, question) in [
-            ("1", "/agent 1", "m2", "q2"),
             ("2", "/agent 1", "m3", "q2"),
             ("3", "/agent cancel", "m1", "q1"),
         ] {
@@ -1587,35 +1695,217 @@ mod tests {
         }
     }
 
+    /// Every way of seeming to mean the only question there is.
     #[tokio::test]
-    async fn a_question_not_seen_first_is_not_answered() {
-        // Sent after the message, or in the same second.
-        for at in [SENT_AT, SENT_AT + 1] {
-            let fixture = bound_fixture(questions(&["q1"]));
-            asked(&fixture, "q1", &["m1"], at).await;
-            for (id, text) in [("1", "/agent 1"), ("2", "/agent cancel")] {
-                fixture.router.handle(&inbound(id, text)).await.unwrap();
-                assert_eq!(last_reply(&fixture), REPLY_UNCLEAR);
-            }
-            assert!(fixture.host.sends().is_empty());
-        }
-        // Never sent here.
+    async fn bare_text_never_answers_the_only_question() {
         let fixture = bound_fixture(questions(&["q1"]));
-        fixture
-            .router
-            .handle(&inbound("1", "/agent cancel"))
-            .await
-            .unwrap();
+        asked(&fixture, "q1", &["m1"]).await;
+        // Q1 is answered in the web UI while its "1" is on the way; Q2 comes.
+        let mut view = questions(&["q1", "q2"]);
+        view.entries[0].question.as_mut().unwrap().status = crate::QuestionStatus::Answered;
+        fixture.host.set_conversation(OWNER, CONV, view);
+        asked(&fixture, "q2", &["m2"]).await;
+        // Typed offline before the question existed, "yes" arrives after it.
+        for (index, text) in ["/agent 1", "/agent yes", "/agent cancel"]
+            .into_iter()
+            .enumerate()
+        {
+            for (offline, earlier) in [(false, 0), (true, 200)] {
+                let mut message = inbound(&format!("{index}-{earlier}"), text);
+                message.is_offline = offline;
+                message.timestamp_unix -= earlier;
+                fixture.router.handle(&message).await.unwrap();
+                assert_eq!(last_reply(&fixture), REPLY_UNCLEAR, "{text}");
+            }
+        }
+        let message = quoting("a", "/agent 1", "m1");
+        fixture.router.handle(&message).await.unwrap();
+        assert_eq!(last_reply(&fixture), REPLY_SETTLED);
         assert!(fixture.host.sends().is_empty());
-        assert_eq!(last_reply(&fixture), REPLY_NOTHING_TO_CANCEL);
+        let message = quoting("b", "/agent 1", "m2");
+        fixture.router.handle(&message).await.unwrap();
+        let send = fixture.host.sends().pop().unwrap().2;
+        assert_eq!(send.question.as_deref(), Some("q2"));
+    }
+
+    /// Someone else can use the id of a message this bridge sent.
+    #[tokio::test]
+    async fn a_quote_of_anothers_message_is_not_an_answer() {
+        let fixture = bound_fixture(questions(&["q1"]));
+        asked(&fixture, "q1", &["m1"]).await;
+        let mut message = quoting("1", "/agent 1", "m1");
+        message.quoted_id.as_mut().unwrap().is_ours = false;
+        fixture.router.handle(&message).await.unwrap();
+        assert_eq!(last_reply(&fixture), REPLY_UNCLEAR);
+        assert!(fixture.host.sends().is_empty());
+        let logged = log_lines(&fixture).remove(0);
+        assert_eq!(logged.quoted_id.as_deref(), Some("m1"));
+    }
+
+    #[tokio::test]
+    async fn text_is_a_prompt_while_the_question_is_not_here() {
+        for partly_sent in [false, true] {
+            let fixture = bound_fixture(questions(&["q1"]));
+            if partly_sent {
+                let mut settings = fixture.settings.lock().await;
+                settings
+                    .note_question(JID, OWNER, CONV, "q1", "m1", false)
+                    .unwrap();
+            }
+            let cancel = inbound("1", "/agent cancel");
+            fixture.router.handle(&cancel).await.unwrap();
+            assert!(fixture.host.sends().is_empty());
+            assert_eq!(last_reply(&fixture), REPLY_NOTHING_TO_CANCEL);
+            let text = inbound("2", "/agent 1");
+            fixture.router.handle(&text).await.unwrap();
+            let send = fixture.host.sends().pop().unwrap().2;
+            assert_eq!(send.question, None);
+            assert!(send.body.ends_with("\n\n1"), "an ordinary prompt");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_that_is_another_options_text_is_asked_about() {
+        let mut view = empty_view();
+        view.entries
+            .push(question_entry("q1", "How many?", &["2", "1"]));
+        let fixture = bound_fixture(view);
+        asked(&fixture, "q1", &["m1"]).await;
+        let message = quoting("1", "/agent 1", "m1");
+        fixture.router.handle(&message).await.unwrap();
+        assert_eq!(last_reply(&fixture), answer::ambiguous("1"));
+        assert!(fixture.host.sends().is_empty());
+        assert_eq!(
+            outcomes(&fixture, "1"),
+            [Outcome::Logged, Outcome::NotAnswered]
+        );
+    }
+
+    fn break_settings(fixture: &Fixture, age: Duration) {
+        let path = fixture.root.path().join("whatsapp/settings.json");
+        std::fs::write(&path, "{ // typo").unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_runs_while_the_settings_cannot_be_read() {
+        let fixture = bound_fixture(questions(&["q1"]));
+        asked(&fixture, "q1", &["m1"]).await;
+        let path = fixture.root.path().join("whatsapp/settings.json");
+        fixture.router.handle(&inbound("0", "hello")).await.unwrap();
+        let good = std::fs::read(&path).unwrap();
+        break_settings(&fixture, Duration::from_secs(10));
+        for (id, text) in [("1", "/agent 1"), ("2", "/agent status"), ("3", "/agent 1")] {
+            fixture
+                .router
+                .handle(&quoting(id, text, "m1"))
+                .await
+                .unwrap();
+            assert_eq!(last_reply(&fixture), command::REPLY_SETTINGS);
+            assert_eq!(
+                outcomes(&fixture, id),
+                [Outcome::Logged, Outcome::SettingsUnreadable]
+            );
+        }
+        assert_eq!(fixture.sink.sent().len(), 3, "said every time");
+        // Someone who may not ask is not told, nor is ordinary talk answered.
+        let mut stranger = inbound("4", "/agent do it");
+        stranger.sender = "447700900999@s.whatsapp.net".into();
+        fixture.router.handle(&stranger).await.unwrap();
+        fixture.router.handle(&inbound("5", "hello")).await.unwrap();
+        assert_eq!(fixture.sink.sent().len(), 3);
+        assert!(fixture.host.sends().is_empty());
+
+        std::fs::write(&path, good).unwrap();
         fixture
             .router
-            .handle(&inbound("2", "/agent 1"))
+            .handle(&quoting("6", "/agent 1", "m1"))
             .await
             .unwrap();
-        let send = fixture.host.sends().pop().unwrap().2;
-        assert_eq!(send.question, None);
-        assert!(send.body.ends_with("\n\n1"), "an ordinary prompt");
+        assert_eq!(fixture.host.sends().len(), 1);
+    }
+
+    /// The file can break after the first look at it.
+    #[tokio::test]
+    async fn the_settings_are_looked_at_again_right_before_sending() {
+        let fixture = bound_fixture(questions(&["q1"]));
+        fixture.router.handle(&inbound("0", "hello")).await.unwrap();
+        break_settings(&fixture, Duration::from_secs(10));
+        let chat = fixture.settings.lock().await.chat(JID).unwrap();
+        let dir = {
+            let mut settings = fixture.settings.lock().await;
+            let mut chats = fixture.chats.lock().await;
+            chats
+                .ensure_chat(&mut settings, JID, "dm", "Alex", 1)
+                .unwrap()
+        };
+        let text = Command::Text { text: "go".into() };
+        let message = inbound("1", "/agent go");
+        fixture
+            .router
+            .dispatch(JID, &chat, text, &message, &dir)
+            .await;
+        let view = questions(&["q1"]);
+        let target = Target {
+            jid: JID,
+            owner: OWNER,
+            conversation: CONV,
+            inbound: &message,
+            dir: &dir,
+        };
+        fixture
+            .router
+            .settle(&target, &view.entries[0], "Local".into(), false, "done")
+            .await;
+        assert!(fixture.host.sends().is_empty());
+        let said: Vec<String> = fixture.sink.sent().into_iter().map(|sent| sent.1).collect();
+        assert_eq!(said, [command::REPLY_SETTINGS; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_reply_is_tried_again() {
+        let fixture = bound_fixture(empty_view());
+        *fixture.sink.fail_sends.lock().unwrap() = 2;
+        let start = tokio::time::Instant::now();
+        let cancel = inbound("1", "/agent cancel");
+        fixture.router.handle(&cancel).await.unwrap();
+        assert!(fixture.sink.sent().is_empty());
+        assert_eq!(start.elapsed(), Duration::ZERO, "others go on");
+        let status = inbound("2", "/agent status");
+        *fixture.sink.fail_sends.lock().unwrap() = 1;
+        fixture.router.handle(&status).await.unwrap();
+        assert_eq!(outcomes(&fixture, "2"), [Outcome::Logged]);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(fixture.sink.sent().len(), 2);
+        assert_eq!(
+            outcomes(&fixture, "2"),
+            [Outcome::Logged, Outcome::StatusReplied]
+        );
+        assert_eq!(log_lines(&fixture).len(), 4, "both are in the log");
+        assert!(replies(&fixture, "1").is_empty());
+
+        // Not for ever, and then it shows.
+        *fixture.sink.fail_sends.lock().unwrap() = 100;
+        let before = *fixture.sink.attempts.lock().unwrap();
+        let cancel = inbound("3", "/agent cancel");
+        fixture.router.handle(&cancel).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(*fixture.sink.attempts.lock().unwrap(), before + 5);
+        assert_eq!(replies(&fixture, "3"), [Outcome::Failed]);
+
+        // Nor once the chat is disabled.
+        let cancel = inbound("4", "/agent cancel");
+        fixture.router.handle(&cancel).await.unwrap();
+        fixture
+            .settings
+            .lock()
+            .await
+            .set_record(JID, false)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(*fixture.sink.attempts.lock().unwrap(), before + 6);
     }
 
     #[tokio::test]
@@ -1623,12 +1913,12 @@ mod tests {
         let mut view = questions(&["q0", "q1"]);
         view.entries[0].question.as_mut().unwrap().status = crate::QuestionStatus::Answered;
         let fixture = bound_fixture(view);
-        asked(&fixture, "q0", &["m0"], SENT_AT - 9).await;
-        asked(&fixture, "q1", &["m1"], SENT_AT - 9).await;
+        asked(&fixture, "q0", &["m0"]).await;
+        asked(&fixture, "q1", &["m1"]).await;
         {
             let mut settings = fixture.settings.lock().await;
             settings
-                .note_question(JID, OWNER, "elsewhere", "q1", "m9", Some(SENT_AT - 9))
+                .note_question(JID, OWNER, "elsewhere", "q1", "m9", true)
                 .unwrap();
         }
         for (id, quoted) in [("1", "m0"), ("2", "m9")] {
@@ -1643,10 +1933,11 @@ mod tests {
     /// the settings.
     #[tokio::test]
     async fn a_question_known_only_from_the_log_can_be_answered() {
-        for (at, quoted, answered) in [
-            (SENT_AT - 60, None, true),
-            (SENT_AT - 2, None, false),
-            (SENT_AT - 2, Some("m1"), true),
+        let whole = "Where to?\n\nReply /agent 1, or /agent <your answer>, or /agent cancel";
+        for (logged, quoted, expected) in [
+            (whole, Some("m1"), None),
+            (whole, None, Some(REPLY_UNCLEAR)),
+            ("Where to?\n(1/2)", Some("m1"), Some("")),
         ] {
             let fixture = bound_fixture(questions(&["q1"]));
             {
@@ -1655,19 +1946,28 @@ mod tests {
                 chats
                     .ensure_chat(&mut settings, JID, "dm", "Alex", 1)
                     .unwrap();
-                let mut record = log_record(&inbound("m1", "Where to?"), String::new());
+                let mut record = log_record(&inbound("m1", logged), String::new());
                 record.from_me = true;
-                record.ts_unix = at as u64;
                 record.origin = Some("agent".into());
                 record.conversation = Some(CONV.into());
                 record.entry = Some("q1".into());
                 assert!(chats.append(JID, &record).unwrap());
             }
-            let mut message = inbound("1", "/agent 1");
-            message.quoted_id = quoted.map(ToString::to_string);
+            let message = match quoted {
+                Some(quoted) => quoting("1", "/agent 1", quoted),
+                None => inbound("1", "/agent 1"),
+            };
             fixture.router.handle(&message).await.unwrap();
-            assert_eq!(fixture.host.sends().len(), usize::from(answered), "{at}");
-            assert_eq!(last_reply(&fixture) == REPLY_UNCLEAR, !answered);
+            let sends = fixture.host.sends();
+            match expected {
+                None => assert_eq!(sends[0].2.question.as_deref(), Some("q1")),
+                // Nothing says it was all sent, so this is a prompt.
+                Some("") => assert_eq!(sends[0].2.question, None),
+                Some(reply) => {
+                    assert!(sends.is_empty());
+                    assert_eq!(last_reply(&fixture), reply);
+                }
+            }
         }
     }
 
@@ -1685,7 +1985,6 @@ mod tests {
         forwarder.forward_once(JID, OWNER, CONV).await.unwrap();
         let chat = fixture.settings.lock().await.chat(JID).unwrap();
         let id = chat.questions[0].messages[0].clone();
-        // The fixture's messages are older than this delivery.
         fixture
             .router
             .handle(&inbound("1", "/agent 2"))
@@ -1700,12 +1999,12 @@ mod tests {
     #[tokio::test]
     async fn a_refused_answer_is_reported_every_time() {
         let fixture = bound_fixture(questions(&["q1"]));
-        asked(&fixture, "q1", &["m1"], SENT_AT - 9).await;
+        asked(&fixture, "q1", &["m1"]).await;
         fixture.host.fail_with("already answered");
         for id in ["1", "2"] {
             fixture
                 .router
-                .handle(&inbound(id, "/agent 1"))
+                .handle(&quoting(id, "/agent 1", "m1"))
                 .await
                 .unwrap();
         }
@@ -1846,6 +2145,7 @@ mod tests {
                 .message(Arc::new(message))
                 .info(Arc::new(info))
                 .build(),
+            &crate::client::OwnAccount::default(),
         )
         .expect("a media message converts")
     }
@@ -2710,7 +3010,7 @@ mod tests {
         let fixture = base_fixture();
         *fixture.sink.stall_send.lock().unwrap() = true;
         tokio::time::timeout(
-            REPLY_TIMEOUT + Duration::from_secs(1),
+            bridge_core::replies::FIRST_TRY_WAIT + Duration::from_secs(1),
             fixture.router.handle(&inbound("id-1", "/agent status")),
         )
         .await
@@ -2912,7 +3212,7 @@ mod tests {
             .push(question_entry("q1", "First?", &["a", "b"]));
         view.pending_questions = 1;
         let waiting = bound_fixture(view);
-        asked(&waiting, "q1", &["m1"], SENT_AT).await;
+        asked(&waiting, "q1", &["m1"]).await;
         waiting
             .router
             .handle(&inbound("unclear", "/agent 1"))
@@ -2993,6 +3293,8 @@ mod tests {
             .handle(&inbound("status", "/agent status"))
             .await
             .unwrap();
+        assert_eq!(outcomes(&fixture, "status"), [Outcome::Logged]);
+        tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(
             outcomes(&fixture, "status"),
             [Outcome::Logged, Outcome::Failed]

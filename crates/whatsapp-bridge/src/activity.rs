@@ -76,9 +76,13 @@ pub enum Outcome {
     Cancelled,
     /// `/agent cancel` with no question waiting that this chat was sent.
     NothingToCancel,
-    /// It was not certain which question an answer or cancel was for, or that
-    /// question was settled. `detail` is what the sender was told.
+    /// An answer, cancel or prompt that did not say which waiting question it
+    /// was for, or what it said about it was unusable. `detail` is what the
+    /// sender was told.
     NotAnswered,
+    /// `settings.json` cannot be read and may hold a revocation, so nothing is
+    /// run. `detail` says what is wrong with it.
+    SettingsUnreadable,
     StatusReplied,
     /// The routing queue was full, so the message was neither logged nor run.
     QueueDropped,
@@ -1542,6 +1546,7 @@ mod tests {
             (Outcome::Cancelled, "cancelled"),
             (Outcome::NothingToCancel, "nothing_to_cancel"),
             (Outcome::NotAnswered, "not_answered"),
+            (Outcome::SettingsUnreadable, "settings_unreadable"),
             (Outcome::StatusReplied, "status_replied"),
             (Outcome::QueueDropped, "queue_dropped"),
             (Outcome::Failed, "failed"),

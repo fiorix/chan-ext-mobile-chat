@@ -74,8 +74,6 @@ struct FakeState {
     /// Answers to give before the usual ones, by method.
     scripted: HashMap<String, VecDeque<(u16, Value)>>,
     next_message_id: i64,
-    /// The time messages are sent at.
-    date: i64,
     /// Methods that never answer.
     hanging: Vec<String>,
     bot_id: i64,
@@ -95,7 +93,6 @@ impl Fake {
             base_url: format!("http://{}", listener.local_addr().unwrap()),
             state: Arc::new(Mutex::new(FakeState {
                 next_message_id: 5000,
-                date: NOW - 10,
                 bot_id: 123_456,
                 ..FakeState::default()
             })),
@@ -141,10 +138,6 @@ impl Fake {
 
     pub(crate) fn hang(&self, method: &str) {
         self.state.lock().unwrap().hanging.push(method.to_string());
-    }
-
-    pub(crate) fn send_at(&self, date: i64) {
-        self.state.lock().unwrap().date = date;
     }
 
     pub(crate) fn become_bot(&self, bot_id: i64) {
@@ -217,7 +210,7 @@ impl Fake {
             }
             "sendMessage" => {
                 state.next_message_id += 1;
-                json!({ "message_id": state.next_message_id, "date": state.date })
+                json!({ "message_id": state.next_message_id, "date": NOW })
             }
             _ => json!(true),
         }

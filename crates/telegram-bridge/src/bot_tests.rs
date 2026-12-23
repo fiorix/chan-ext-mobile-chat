@@ -157,8 +157,7 @@ impl Rig {
         loop {
             let chat = shared.settings.lock().await.chat(&chat.to_string());
             let mut questions = chat.unwrap().questions.into_iter();
-            if let Some(known) =
-                questions.find(|known| known.entry == entry && known.complete_at.is_some())
+            if let Some(known) = questions.find(|known| known.entry == entry && known.is_complete())
             {
                 let number = |key: &String| key.rsplit(':').next().unwrap().parse().unwrap();
                 return known.messages.iter().map(number).collect();
@@ -175,8 +174,25 @@ impl Rig {
     }
 
     async fn replies_to(&self, chat: Value, message_id: i64, text: &str) {
-        let extra = json!({ "text": text, "reply_to_message": { "message_id": message_id } });
-        self.deliver(self.message(chat, user(ANA), extra)).await;
+        self.replies_with(chat, message_id, text, json!({})).await;
+    }
+
+    async fn replies_with(&self, chat: Value, message_id: i64, text: &str, extra: Value) {
+        let quoted = json!({ "message_id": message_id, "chat": chat });
+        let mut message = json!({ "text": text, "reply_to_message": quoted });
+        let extra = extra.as_object().unwrap().clone();
+        message.as_object_mut().unwrap().extend(extra);
+        self.deliver(self.message(chat, user(ANA), message)).await;
+    }
+
+    /// Ask, and reply to the last message of the question.
+    async fn ana_answers(&self, question: EntryView, text: &str) {
+        let ids = self.ask_ana(vec![question]).await;
+        self.replies_to(dm(ANA), *ids.last().unwrap(), text).await;
+    }
+
+    fn last_reply(&self) -> String {
+        self.replies().pop().unwrap()
     }
 
     /// Have the agent ask, and return the buttons as they were sent.
@@ -465,8 +481,8 @@ async fn an_option_is_answered_bare_and_other_words_are_framed() {
     .enumerate()
     {
         let id = format!("q{index}");
-        rig.ask_ana(vec![question(&id, &["Local", "Remote"])]).await;
-        rig.ana_says(text).await;
+        rig.ana_answers(question(&id, &["Local", "Remote"]), text)
+            .await;
         let last = rig.sent().pop().unwrap();
         assert_eq!((last.question.as_deref(), last.cancel), (Some(&*id), false));
         match body {
@@ -483,8 +499,8 @@ async fn an_option_is_answered_bare_and_other_words_are_framed() {
         let said = rig.replies().pop().unwrap();
         assert_eq!(said, format!("Answered \"Where?\" with: {shown}"));
     }
-    rig.ask_ana(vec![question("last", &["Local"])]).await;
-    rig.ana_says("/cancel").await;
+    rig.ana_answers(question("last", &["Local"]), "/cancel")
+        .await;
     let last = rig.sent().pop().unwrap();
     assert_eq!(
         (last.question.as_deref(), last.cancel),
@@ -533,33 +549,182 @@ async fn several_questions_need_a_reply_to_one() {
     assert_eq!((last.question.as_deref(), last.cancel), (Some("q1"), true));
 }
 
+/// Every way of seeming to mean the only question there is.
 #[tokio::test]
-async fn a_question_this_chat_did_not_see_first_is_not_answered() {
+async fn bare_text_never_answers_the_only_question() {
     let rig = Rig::with_ana().await;
-    // Asked while the message was on its way, or in the same second.
-    for (index, date) in [NOW, NOW + 1].into_iter().enumerate() {
-        rig.fake.send_at(date);
-        rig.ask_ana(vec![question(&format!("q{index}"), &["Yes"])])
-            .await;
+    // Q1 is answered in the web UI while Ana types "1" for it, and Q2 comes.
+    let q1 = rig.ask_ana(vec![question("q1", &["Yes"])]).await;
+    let mut settled = question("q1", &["Yes"]);
+    settled.question.as_mut().unwrap().status = bridge_core::host::QuestionStatus::Answered;
+    let q2 = rig
+        .ask_ana(vec![settled, question("q2", &["Delete it"])])
+        .await;
+    // Typed offline before the question existed, "yes" arrives after it.
+    for text in ["1", "yes", "/agent 1", "/cancel", "/agent cancel"] {
+        for date in [NOW - 200, NOW, NOW + 30] {
+            let extra = json!({ "text": text, "date": date });
+            rig.deliver(rig.message(dm(ANA), user(ANA), extra)).await;
+            assert_eq!(rig.last_reply(), crate::route_in::REPLY_UNCLEAR, "{text}");
+        }
+    }
+    rig.replies_to(dm(ANA), q1[0], "1").await;
+    assert_eq!(rig.last_reply(), answer::REPLY_SETTLED);
+    assert!(rig.sent().is_empty());
+    rig.replies_to(dm(ANA), q2[0], "1").await;
+    assert_eq!(rig.sent()[0].question.as_deref(), Some("q2"));
+}
+
+/// The number of a message elsewhere can be that of a question here.
+#[tokio::test]
+async fn a_reply_to_another_chats_message_is_not_an_answer() {
+    let rig = Rig::with_ana().await;
+    let id = rig.ask_ana(vec![question("q1", &["Yes"])]).await[0];
+    for elsewhere in [
+        json!({ "external_reply": { "message_id": id } }),
+        json!({ "external_reply": null }),
+        json!({ "reply_to_story": { "id": id } }),
+        json!({ "reply_to_message": { "message_id": id, "chat": group() } }),
+    ] {
+        rig.replies_with(dm(ANA), id, "1", elsewhere.clone()).await;
+        let said = rig.last_reply();
+        assert_eq!(said, crate::route_in::REPLY_UNCLEAR, "{elsewhere}");
+    }
+    assert!(rig.sent().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_end_of_a_long_question_takes_an_answer() {
+    let rig = Rig::with_ana().await;
+    let mut long = question("q1", &["Yes"]);
+    long.body = "word ".repeat(1200);
+    let ids = rig.ask_ana(vec![long]).await;
+    let (last, earlier) = ids.split_last().unwrap();
+    assert!(!earlier.is_empty());
+    for id in earlier {
         for text in ["1", "/cancel"] {
-            rig.ana_says(text).await;
-            assert_eq!(rig.replies().pop().unwrap(), crate::route_in::REPLY_UNCLEAR);
+            rig.replies_to(dm(ANA), *id, text).await;
+            assert_eq!(rig.last_reply(), answer::REPLY_EARLIER_PART);
         }
     }
     assert!(rig.sent().is_empty());
+    rig.replies_to(dm(ANA), *last, "1").await;
+    assert_eq!(rig.sent().len(), 1);
+}
 
+#[tokio::test]
+async fn text_is_a_prompt_while_the_question_is_not_here() {
     // It never got here.
+    let rig = Rig::with_ana().await;
     rig.fake.hang("sendMessage");
     rig.host.set(CONV, vec![question("q9", &["Yes"])]);
-    let calls = rig.fake.calls("sendMessage").len();
-    until("the attempt", || {
-        rig.fake.calls("sendMessage").len() > calls
-    })
-    .await;
+    until("the attempt", || !rig.fake.calls("sendMessage").is_empty()).await;
     rig.ana_says("1").await;
     let last = rig.sent().pop().unwrap();
     assert_eq!(last.question, None);
     assert!(last.body.ends_with("\n\n1"), "an ordinary prompt");
+
+    // Telegram kept refusing it, so it was skipped.
+    let rig = Rig::with_ana().await;
+    let shared = rig.bot.shared().unwrap();
+    let mut settings = shared.settings.lock().await;
+    let chat = settings.chat(&ANA.to_string()).unwrap();
+    let epoch = chat.binding_epoch;
+    let cursor = bridge_core::settings::ForwardCursor {
+        entry: Some("q9".into()),
+        ..Default::default()
+    };
+    let key = ANA.to_string();
+    assert!(
+        settings
+            .advance_forward(&key, OWNER, CONV, epoch, &cursor)
+            .unwrap()
+    );
+    drop(settings);
+    rig.host.set(CONV, vec![question("q9", &["Yes"])]);
+    rig.ana_says("/cancel").await;
+    assert_eq!(rig.last_reply(), answer::REPLY_NOTHING_TO_CANCEL);
+    rig.ana_says("something else then").await;
+    let last = rig.sent().pop().unwrap();
+    assert_eq!((last.question, last.cancel), (None, false));
+}
+
+#[tokio::test]
+async fn a_number_that_is_another_options_text_is_asked_about() {
+    let rig = Rig::with_ana().await;
+    let id = rig.ask_ana(vec![question("q1", &["2", "1"])]).await[0];
+    rig.replies_to(dm(ANA), id, "1").await;
+    assert_eq!(rig.last_reply(), answer::ambiguous("1"));
+    assert!(rig.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_tried_again() {
+    let rig = Rig::with_ana().await;
+    rig.fake.fail("sendMessage", 502, "Bad Gateway", json!({}));
+    let limit = json!({ "retry_after": 1 });
+    rig.fake
+        .fail("sendMessage", 429, "Too Many Requests", limit);
+    let start = Instant::now();
+    rig.ana_says("/cancel").await;
+    assert!(start.elapsed() < Duration::from_secs(1), "others go on");
+    // Another reply meanwhile waits for the limit too.
+    until("the limit", || rig.fake.calls("sendMessage").len() == 2).await;
+    rig.ana_says("/status").await;
+    assert_eq!(rig.fake.calls("sendMessage").len(), 2);
+    until("both replies", || rig.fake.calls("sendMessage").len() == 4).await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    let mut said = rig.replies().split_off(2);
+    said.sort();
+    assert!(said[0].starts_with("Fix the build"));
+    assert_eq!(said[1], answer::REPLY_NOTHING_TO_CANCEL);
+
+    // Not for ever, and not once access is gone.
+    for _ in 0..9 {
+        rig.fake.fail("sendMessage", 502, "Bad Gateway", json!({}));
+    }
+    rig.ana_says("/cancel").await;
+    until("the tries", || rig.fake.calls("sendMessage").len() == 9).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.fake.calls("sendMessage").len(), 9);
+}
+
+#[tokio::test]
+async fn a_reply_is_not_tried_again_in_a_disabled_chat() {
+    let rig = Rig::with_ana().await;
+    let limit = json!({ "retry_after": 1 });
+    rig.fake
+        .fail("sendMessage", 429, "Too Many Requests", limit);
+    rig.ana_says("/cancel").await;
+    rig.bot.set_chat_enabled(ANA, false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(rig.fake.calls("sendMessage").len(), 1);
+}
+
+#[tokio::test]
+async fn a_tap_that_cannot_be_answered_in_place_gets_a_message() {
+    let rig = Rig::with_ana().await;
+    let data = rig.ask(vec![question("q1", &["Yes"])]).await.remove(0);
+    // One failure is retried in place.
+    rig.fake
+        .fail("answerCallbackQuery", 502, "Bad Gateway", json!({}));
+    rig.fake
+        .fail("editMessageReplyMarkup", 502, "Bad Gateway", json!({}));
+    let before = rig.replies().len();
+    rig.tap(dm(ANA), user(ANA), &data).await;
+    until("the retries", || {
+        rig.fake.calls("answerCallbackQuery").len() == 2
+            && rig.fake.calls("editMessageReplyMarkup").len() == 2
+    })
+    .await;
+    assert_eq!(rig.replies().len(), before);
+
+    let data = rig.ask(vec![question("q2", &["Yes"])]).await.remove(0);
+    let old = "Bad Request: query is too old";
+    rig.fake.fail("answerCallbackQuery", 400, old, json!({}));
+    rig.tap(dm(ANA), user(ANA), &data).await;
+    until("the message", || rig.replies().len() == before + 2).await;
+    assert_eq!(rig.last_reply(), "Answered \"Where?\" with: Yes");
 }
 
 #[tokio::test]
@@ -578,18 +743,18 @@ async fn a_topic_message_is_not_a_reply_to_the_topic() {
     let topic = |extra: Value| {
         let mut message = json!({
             "text": "/agent 1", "message_thread_id": 3,
-            "reply_to_message": { "message_id": 3 },
+            "reply_to_message": { "message_id": 3, "chat": group() },
         });
         let extra = extra.as_object().unwrap().clone();
         message.as_object_mut().unwrap().extend(extra);
         rig.message(group(), user(ANA), message)
     };
-    // The same numbers outside a topic are a reply to message 3.
-    rig.deliver(topic(json!({}))).await;
-    assert!(rig.sent().is_empty());
+    // Its number is known here to be no question's.
     rig.deliver(topic(json!({ "is_topic_message": true })))
         .await;
-    assert_eq!(rig.sent().pop().unwrap().question.as_deref(), Some("q1"));
+    let said = rig.replies().pop().unwrap();
+    assert_eq!(said, crate::route_in::REPLY_UNCLEAR_GROUP);
+    assert!(rig.sent().is_empty());
 }
 
 #[tokio::test]
@@ -1427,7 +1592,7 @@ async fn nobody_commands_while_the_settings_cannot_be_read() {
     rig.ana_says("1").await;
     assert_eq!(
         rig.replies().pop().unwrap(),
-        crate::route_in::REPLY_SETTINGS
+        bridge_core::command::REPLY_SETTINGS
     );
     let answer = rig.tap(dm(ANA), user(ANA), &button).await;
     assert!(answer.as_str().unwrap().contains("settings file"));
@@ -1466,6 +1631,7 @@ async fn settings_that_break_under_a_command_stop_it() {
     rig.host.release();
     until("the update", || rig.fake.unconfirmed() == 0).await;
     assert!(rig.sent().is_empty());
+    assert_eq!(rig.replies(), [bridge_core::command::REPLY_SETTINGS]);
 }
 
 #[tokio::test]

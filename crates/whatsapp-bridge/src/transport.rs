@@ -3,7 +3,7 @@
 //! generic types for this transport.
 
 use bridge_core::host::EntryView;
-use bridge_core::transport::{Rendered, Transport};
+use bridge_core::transport::{Rendered, Transport, ends_with_instructions};
 
 pub use bridge_core::route_out::{primed_cursor, primed_cursor_with_questions};
 pub use bridge_core::store::ChatMeta;
@@ -32,7 +32,14 @@ impl Transport for WhatsApp {
         let chunks = whatsapp_text::chunk(&text, CHUNK_MAX_CHARS);
         Rendered { text, chunks }
     }
+
+    fn ends_question(logged: &str) -> bool {
+        ends_with_instructions(logged, CLOSING)
+    }
 }
+
+/// How every question ends, also as earlier builds sent it.
+const CLOSING: &str = "/agent <your answer>, or /agent cancel";
 
 /// The question text, in exactly this shape:
 ///
@@ -43,21 +50,27 @@ impl Transport for WhatsApp {
 /// 1. Local
 /// 2. Remote
 ///
-/// Reply /agent 1, or /agent <your answer>, or /agent cancel
+/// Reply to this message with /agent 1, or /agent <your answer>, or /agent cancel
 /// ```
+///
+/// Without options, `/agent 1` is left out.
 pub fn render_question(entry: &EntryView) -> String {
     let mut out = format!("*Question from {}*\n", entry.agent_name);
     out.push_str(&whatsapp_text::render(&entry.body));
+    let mut by_number = "";
     if let Some(question) = &entry.question
         && !question.options.is_empty()
     {
+        by_number = "/agent 1, or ";
         out.push_str("\n\n");
         for (index, option) in question.options.iter().enumerate() {
             out.push_str(&format!("{}. {}\n", index + 1, option));
         }
         out.pop();
     }
-    out.push_str("\n\nReply /agent 1, or /agent <your answer>, or /agent cancel");
+    out.push_str(&format!(
+        "\n\nReply to this message with {by_number}{CLOSING}"
+    ));
     out
 }
 
@@ -296,8 +309,31 @@ mod tests {
             Where should we run this?\n\n\
             1. Local\n\
             2. Remote\n\n\
-            Reply /agent 1, or /agent <your answer>, or /agent cancel"
+            Reply to this message with /agent 1, or /agent <your answer>, or /agent cancel"
         );
+        let open = render_question(&question("q1", "What next?", &[]));
+        assert_eq!(
+            open,
+            "*Question from claude*\nWhat next?\n\n\
+            Reply to this message with /agent <your answer>, or /agent cancel"
+        );
+    }
+
+    /// Only that message can be replied to with an answer.
+    #[test]
+    fn the_last_message_of_a_question_is_recognized() {
+        for words in (0..1700).step_by(17) {
+            let body = "word ".repeat(words) + "Reply with /agent <your answer>, or /agent cancel";
+            let entry = question("q1", &body, &["Local", "Remote"]);
+            let chunks = WhatsApp::render(&entry).chunks;
+            let (last, earlier) = chunks.split_last().unwrap();
+            assert!(WhatsApp::ends_question(last), "{last}");
+            assert!(!earlier.iter().any(|chunk| WhatsApp::ends_question(chunk)));
+        }
+        let before = "Where?\n\nReply /agent 1, or /agent <your answer>, or /agent cancel";
+        assert!(WhatsApp::ends_question(before));
+        assert!(WhatsApp::ends_question(&format!("{before}\n(2/2)")));
+        assert!(!WhatsApp::ends_question("Where?\n(1/2)"));
     }
 
     #[tokio::test]
@@ -316,7 +352,7 @@ mod tests {
         assert_eq!(bodies[1], "Still testing...");
         assert_eq!(
             bodies[2],
-            "*Question from claude*\nWhere should we run this?\n\n1. Local\n2. Remote\n\nReply /agent 1, or /agent <your answer>, or /agent cancel"
+            "*Question from claude*\nWhere should we run this?\n\n1. Local\n2. Remote\n\nReply to this message with /agent 1, or /agent <your answer>, or /agent cancel"
         );
         // The user entry never forwards.
         assert!(!bodies.iter().any(|body| body.contains("ignored")));

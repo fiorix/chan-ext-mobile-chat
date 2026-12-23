@@ -201,7 +201,10 @@ fn weight(inbound: &Inbound) -> usize {
         + inbound.push_name.len()
         + inbound.timestamp.len()
         + inbound.text.len()
-        + inbound.quoted_id.as_ref().map_or(0, String::len)
+        + inbound
+            .quoted_id
+            .as_ref()
+            .map_or(0, |quoted| quoted.id.len())
         + media
 }
 

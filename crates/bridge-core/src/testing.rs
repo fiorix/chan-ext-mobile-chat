@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::EntryView;
 use crate::settings::{ChatSettings, SettingsDoc};
-use crate::transport::{Rendered, Transport};
+use crate::transport::{Rendered, Transport, ends_with_instructions};
 
 const CHUNK_CHARS: usize = 3500;
+
+/// What the last message of a question ends with.
+pub(crate) const ENDING: &str = "or /cancel";
 
 pub(crate) struct TestTransport;
 
@@ -50,6 +53,10 @@ impl Transport for TestTransport {
     const LOG_TAG: &'static str = "test";
     const ID_PREFIX: &'static str = "test";
     type Settings = Settings;
+
+    fn ends_question(logged: &str) -> bool {
+        ends_with_instructions(logged, ENDING)
+    }
 
     /// The body as written, cut at a fixed width with `(1/2)` markers.
     fn render(entry: &EntryView) -> Rendered {
