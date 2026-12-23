@@ -1,13 +1,14 @@
 //! Telegram as a [`bridge_core::transport::Transport`]: its names, how an
 //! entry is rendered, and the buttons that answer a question.
 
+use bridge_core::answer::one_line;
 use bridge_core::host::{EntryView, QuestionStatus};
 use bridge_core::transport::{Rendered, Transport};
 use sha2::{Digest, Sha256};
 
 use crate::api::{Button, InlineKeyboard};
 use crate::settings::Settings;
-use crate::telegram_text;
+use crate::telegram_text::{self, is_label};
 
 /// The marker type for Telegram.
 pub struct Telegram;
@@ -78,15 +79,15 @@ fn question_markdown(entry: &EntryView) -> String {
         .as_ref()
         .is_some_and(|question| question.status == QuestionStatus::Pending);
     let hint = match options.len() {
-        0 => "Reply /agent <your answer>, or /agent cancel.",
+        0 => "Reply to this message with your answer or /cancel.",
         1..=MAX_BUTTONS if pending => {
-            "Tap an option, or reply /agent 1, /agent <your answer>, or /agent cancel."
+            "Tap an option, or reply to this message with its number, your own answer or /cancel."
         }
-        _ => "Reply /agent 1, or /agent <your answer>, or /agent cancel.",
+        _ => "Reply to this message with an option's number, your own answer or /cancel.",
     };
     out.push('\n');
     out.push_str(&escape_markdown(hint));
-    out.push_str(" In a private chat you can leave out /agent.");
+    out.push_str(" In a group, reply with /agent and your answer, or /agent cancel.");
     out
 }
 
@@ -126,7 +127,7 @@ pub(crate) fn html_to_text(html: &str, with_urls: bool) -> String {
         } else if tag == "/a"
             && let Some((url, start)) = link.take()
             && with_urls
-            && out[start..] != url
+            && !is_label(&out[start..], &url)
         {
             out.push_str(&format!(" ({url})"));
         }
@@ -174,7 +175,7 @@ pub(crate) fn keyboard(tag: &str, options: &[String]) -> Option<InlineKeyboard> 
         .enumerate()
         .map(|(index, option)| {
             vec![Button {
-                text: shorten(&format!("{}. {}", index + 1, option), BUTTON_LABEL_CHARS),
+                text: one_line(&format!("{}. {}", index + 1, option), BUTTON_LABEL_CHARS),
                 callback_data: format!("{CALLBACK_PREFIX}{tag}:{index}"),
             }]
         })
@@ -186,16 +187,6 @@ pub(crate) fn keyboard(tag: &str, options: &[String]) -> Option<InlineKeyboard> 
 pub(crate) fn parse_callback(data: &str) -> Option<(&str, usize)> {
     let (tag, index) = data.strip_prefix(CALLBACK_PREFIX)?.split_once(':')?;
     Some((tag, index.parse().ok()?))
-}
-
-/// `text` on one line of at most `max` characters.
-pub(crate) fn shorten(text: &str, max: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
-        return line;
-    }
-    let kept: String = line.chars().take(max.saturating_sub(3)).collect();
-    format!("{}...", kept.trim_end())
 }
 
 #[cfg(test)]
@@ -212,8 +203,8 @@ mod tests {
         assert_eq!(
             Telegram::log_text(&rendered.chunks[0]),
             "Question from claude\n\nWhere?\n\n1. Local *now*\n2. 3) <Remote> # x\n\n\
-             Tap an option, or reply /agent 1, /agent <your answer>, or /agent cancel. \
-             In a private chat you can leave out /agent."
+             Tap an option, or reply to this message with its number, your own answer or /cancel. \
+             In a group, reply with /agent and your answer, or /agent cancel."
         );
         assert!(rendered.chunks[0].contains("&lt;Remote&gt;"));
 

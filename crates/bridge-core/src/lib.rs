@@ -16,10 +16,12 @@
 //! | [`route_out`] | Per-conversation forwarder, entry diffing, retries, delivery reporting |
 //! | [`settings`] | Bindings and forward cursors, atomic load/save, live reload |
 //! | [`store`] | Chat directories, `meta.json`, JSONL append, rotation |
+//! | [`answer`] | Which question, if any, a message from a chat answers |
 //! | [`command`] | `/agent` grammar, command age, auto-reply debounce |
 //! | [`root`] | Data directory creation and its process lock |
 //! | [`ids`] | Message ids and content fingerprints |
 
+pub mod answer;
 pub mod command;
 pub mod host;
 pub mod ids;

@@ -19,7 +19,8 @@ pub enum Command {
     Prompt { text: String },
     /// `/agent <answer>` where a bare integer selects an option by position.
     Answer { text: String },
-    /// `/agent cancel`: cancel the oldest pending question.
+    /// `/agent cancel`: cancel a pending question; [`crate::answer`] decides
+    /// which.
     Cancel,
 }
 

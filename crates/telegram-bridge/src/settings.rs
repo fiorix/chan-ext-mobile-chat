@@ -72,9 +72,11 @@ impl SettingsDoc for Settings {
     fn normalize(&mut self) {
         let allow = &self.allow;
         for (key, chat) in &mut self.chats {
+            // Only the canonical spelling is ever looked up, so another one,
+            // such as "+5", would escape a revocation.
             let open = key
                 .parse::<i64>()
-                .is_ok_and(|id| id < 0 || is_allowed_id(allow, id));
+                .is_ok_and(|id| id.to_string() == *key && (id < 0 || is_allowed_id(allow, id)));
             if !open {
                 chat.record = false;
             }
@@ -126,6 +128,18 @@ impl Settings {
         true
     }
 
+    /// Bind a chat to a conversation whose transcript is out of sight. Without a
+    /// position the forwarder skips the backlog when it first sees it.
+    pub fn bind_unprimed(&mut self, chat_id: i64, owner: &str, conversation: &str) -> bool {
+        let Some(chat) = self.chats.get_mut(&chat_id.to_string()) else {
+            return false;
+        };
+        unbind(chat);
+        chat.owner = Some(owner.to_string());
+        chat.conversation = Some(conversation.to_string());
+        true
+    }
+
     /// Move a group's settings to the supergroup it became. An entry already
     /// at the new id wins, and the old one, a chat that no longer exists, is
     /// closed. Returns whether anything changed.
@@ -169,6 +183,7 @@ fn unbind(chat: &mut ChatSettings) {
         dir: chat.dir.take(),
         record: chat.record,
         binding_epoch: chat.binding_epoch.wrapping_add(1),
+        questions: std::mem::take(&mut chat.questions),
         ..ChatSettings::default()
     };
 }
@@ -229,6 +244,18 @@ mod tests {
         settings.normalize();
         assert!(settings.chats["5"].conversation.is_some());
         assert!(settings.chats["-7"].conversation.is_some());
+
+        for key in ["+5", "05", "-07", " 5", "0"] {
+            settings.chats.insert(key.into(), bound());
+        }
+        settings.normalize();
+        assert_eq!(
+            settings.chats.values().filter(|chat| chat.record).count(),
+            2
+        );
+        settings
+            .chats
+            .retain(|key, _| ["5", "-7"].contains(&key.as_str()));
 
         settings.allow.clear();
         settings.chats.get_mut("-7").unwrap().record = false;

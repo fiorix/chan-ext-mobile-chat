@@ -1,27 +1,29 @@
 //! The bot's lifecycle, its status, and what the operator can do with it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bridge_core::host::{Host, Resolved};
 use bridge_core::root::RootLock;
-use bridge_core::route_out::{ForwarderSet, primed_cursor};
+use bridge_core::route_out::{ForwarderSet, primed_cursor_with_questions};
+use bridge_core::settings::DeliveredQuestion;
 use bridge_core::store::{ChatDir, ChatMeta};
 use bridge_core::transport::Transport;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use tokio::time::MissedTickBehavior;
 
 use crate::api::{ApiClient, ApiConfig, ApiError, BotCommand, BotToken, PollConfig, Poller, User};
-use crate::enroll::{CODE_LIFETIME_SECS, Enrollment};
+use crate::enroll::{CODE_LIFETIME_SECS, Enrollment, Now};
 use crate::names;
-use crate::outbound::{TelegramSink, detached};
+use crate::outbound::{TelegramSink, detached, is_key_of};
 use crate::route_in::Router;
 use crate::seen::SeenGroups;
-use crate::settings::SettingsStore;
+use crate::settings::{AllowedUser, Settings, SettingsStore};
 use crate::token::load_token;
 use crate::transport::{ChatStore, Telegram};
 
@@ -29,14 +31,16 @@ use crate::transport::{ChatStore, Telegram};
 /// through [`Bot`] take effect at once.
 const FORWARDER_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often the status checks that `settings.json` can still be read.
+const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long an unreadable `settings.json` may be an editor caught mid-write.
+/// Past that it may hide a revocation, so nobody commands anything.
+const UNREADABLE_GRACE: Duration = Duration::from_secs(3);
+
 /// How long shutdown lets the update being handled finish. Cutting it off
 /// loses it, since it is already logged.
 const HANDLER_GRACE: Duration = Duration::from_secs(2);
-
-/// How long after a failed poll, on top of the poller's own waits, silence
-/// means polling works again. The poller reports failures and updates, but not
-/// a poll that returns nothing.
-const RECOVERY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Startup values, the `[telegram]` section of the configuration.
 #[derive(Debug, Clone)]
@@ -87,6 +91,9 @@ pub enum Status {
         /// Set when the allowlist and bindings in use were made with another
         /// bot, until [`Bot::acknowledge_bot_change`].
         previous_bot_id: Option<i64>,
+        /// Why `settings.json` cannot be used, while it cannot. Commands and
+        /// button taps are refused and nothing is saved or sent until then.
+        settings_error: Option<String>,
     },
     Error {
         detail: String,
@@ -127,6 +134,10 @@ pub struct ChatInfo {
     pub conversation: Option<String>,
     /// Unix time.
     pub last_seen: Option<i64>,
+    /// For a group that is not in the settings: the latest allowed user who
+    /// wrote there. Anyone can add the bot to a group and name it after
+    /// another, so one without this may not be what it seems.
+    pub allowed_speaker: Option<AllowedUserInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,8 +212,21 @@ impl Shared {
         }
     }
 
-    pub(crate) fn claim_code(&self, code: &str) -> bool {
-        lock(&self.enrollment).claim(code, self.now())
+    /// Use up the current enrollment code if it is anywhere in `text`.
+    pub(crate) fn take_code<'a>(&self, text: &'a str) -> Option<&'a str> {
+        lock(&self.enrollment).take(text, self.both_clocks())
+    }
+
+    fn both_clocks(&self) -> Now {
+        Now {
+            unix: self.now(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    /// Why the settings cannot be relied on, if they cannot.
+    pub(crate) async fn settings_error(&self) -> Option<String> {
+        settings_error(&mut *self.settings.lock().await)
     }
 
     pub(crate) async fn enroll(&self, user: &User) -> Result<()> {
@@ -215,18 +239,15 @@ impl Shared {
         });
         if saved.is_err() {
             // Access that would vanish at a restart was not granted.
-            settings.update(|doc| {
-                *doc = before;
-                false
-            })?;
+            settings.restore(before);
         }
         drop(settings);
         self.changed();
         saved.context("saving an enrollment")
     }
 
-    pub(crate) fn observe_group(&self, chat_id: i64, title: String) {
-        let new = lock(&self.seen).observe(chat_id, title, self.now());
+    pub(crate) fn observe_group(&self, chat_id: i64, title: String, allowed_user: Option<i64>) {
+        let new = lock(&self.seen).observe(chat_id, title, self.now(), allowed_user);
         if new {
             self.changes.send_modify(|count| *count += 1);
         }
@@ -246,6 +267,9 @@ impl Shared {
     /// something irreversible.
     pub(crate) async fn still_permits(&self, user: &User, chat_id: i64, binding: &Binding) -> bool {
         let mut settings = self.settings.lock().await;
+        if settings_error(&mut settings).is_some() {
+            return false;
+        }
         let document = settings.get();
         document.allows(user)
             && document.is_enabled(chat_id)
@@ -414,8 +438,10 @@ impl Bot {
         if let Some(shared) = &self.shared {
             lock(&shared.enrollment).cancel();
             // Whoever is writing gets to finish before another process may.
-            let _settings = shared.settings.lock().await;
-            let _chats = shared.chats.lock().await;
+            let mut settings = shared.settings.lock().await;
+            let mut chats = shared.chats.lock().await;
+            settings.close();
+            chats.close();
             lock(&self.lock).take();
         }
         *lock(&self.me) = None;
@@ -438,11 +464,11 @@ impl Bot {
         let Some(me) = lock(&self.me).clone() else {
             bail!("The Telegram bot is not connected.");
         };
-        let now = shared.now();
+        let now = shared.both_clocks();
         let code = lock(&shared.enrollment).issue(now)?;
         Ok(EnrollmentLink {
             url: format!("https://t.me/{}?start={code}", me.username),
-            expires_at: now + CODE_LIFETIME_SECS,
+            expires_at: now.unix + CODE_LIFETIME_SECS,
         })
     }
 
@@ -454,39 +480,36 @@ impl Bot {
     /// The allowlist.
     pub async fn users(&self) -> Result<Vec<AllowedUserInfo>> {
         let mut settings = self.shared()?.settings.lock().await;
-        Ok(settings
-            .get()
-            .allow
-            .iter()
-            .map(|(id, user)| AllowedUserInfo {
-                id: *id,
-                label: user.label.clone(),
-                added: user.added,
-            })
+        let allow = &settings.get().allow;
+        Ok(allow
+            .keys()
+            .filter_map(|id| user_info(allow, *id))
             .collect())
     }
 
     /// Take a user off the allowlist and disable and unbind their private
     /// chat. Effective at once, button taps included. Returns whether anything
-    /// changed. On an error the user is out until the bridge restarts, but the
-    /// file may still list them.
+    /// changed. On an error the user is out all the same, but the file may still
+    /// list them; it is corrected as soon as it can be, or a restart lets them
+    /// back in.
     pub async fn remove_user(&self, user_id: i64) -> Result<bool> {
         let shared = self.shared()?;
-        let mut changed = false;
-        let saved = shared.settings.lock().await.update(|doc| {
-            changed = doc.revoke(user_id);
-            changed
-        });
+        let mut settings = shared.settings.lock().await;
+        let changed = settings.get().clone().revoke(user_id);
+        let saved = settings.update_regardless(move |doc| doc.revoke(user_id));
+        drop(settings);
+        lock(&shared.seen).forget_user(user_id);
         shared.changed();
         saved.map(|()| changed)
     }
 
     /// Chats in the settings and groups seen since the start, most recently
-    /// seen first.
+    /// seen first, except that groups where no allowed user wrote come last.
     pub async fn chats(&self) -> Result<Vec<ChatInfo>> {
         let shared = self.shared()?;
-        let known = shared.settings.lock().await.get().chats.clone();
-        let mut chats: Vec<ChatInfo> = lock(&shared.seen)
+        let document = shared.settings.lock().await.get().clone();
+        let (known, allow) = (document.chats, document.allow);
+        let chats: Vec<ChatInfo> = lock(&shared.seen)
             .iter()
             .filter(|(id, _)| !known.contains_key(&id.to_string()))
             .map(|(id, group)| ChatInfo {
@@ -497,8 +520,13 @@ impl Bot {
                 owner: None,
                 conversation: None,
                 last_seen: Some(group.last_seen),
+                allowed_speaker: group.allowed_user.and_then(|id| user_info(&allow, id)),
             })
             .collect();
+        let (mut chats, mut strangers): (Vec<_>, Vec<_>) = chats
+            .into_iter()
+            .partition(|chat| chat.allowed_speaker.is_some());
+        let recency = |chat: &ChatInfo| (std::cmp::Reverse(chat.last_seen), chat.id);
         for (key, chat) in known {
             let Ok(id) = key.parse() else {
                 continue;
@@ -514,9 +542,12 @@ impl Bot {
                 enabled: chat.record,
                 owner: chat.owner,
                 conversation: chat.conversation,
+                allowed_speaker: None,
             });
         }
-        chats.sort_by_key(|chat| (std::cmp::Reverse(chat.last_seen), chat.id));
+        chats.sort_by_key(recency);
+        strangers.sort_by_key(recency);
+        chats.append(&mut strangers);
         Ok(chats)
     }
 
@@ -530,39 +561,44 @@ impl Bot {
                 .settings
                 .lock()
                 .await
-                .update(|doc| doc.close_chat(chat_id));
+                .update_regardless(move |doc| doc.close_chat(chat_id));
             shared.changed();
             return saved;
         }
+        let allowed = |doc: &Settings| chat_id < 0 || doc.allows_id(chat_id);
+        let refusal = "This is not an allowed user. Enroll them with a link first.";
+        if !allowed(shared.settings.lock().await.get()) {
+            bail!(refusal);
+        }
+        let kind = if chat_id > 0 { "dm" } else { "group" };
+        let seen = lock(&shared.seen).get(chat_id).cloned();
+        let name = seen.map(|group| group.title).unwrap_or_default();
+        // First, since an enabled chat without a log could not be used.
+        shared.open_chat(chat_id, kind, &name, shared.now()).await?;
         {
             let mut settings = shared.settings.lock().await;
-            if chat_id >= 0 && !settings.get().allows_id(chat_id) {
-                bail!("This is not an allowed user. Enroll them with a link first.");
+            let before = settings.get().clone();
+            if !allowed(&before) {
+                bail!(refusal);
             }
-            settings.set_record(&chat_id.to_string(), true)?;
+            // Access that would vanish at a restart was not granted.
+            if let Err(error) = settings.set_record(&chat_id.to_string(), true) {
+                settings.restore(before);
+                return Err(error);
+            }
         }
-        let seen = lock(&shared.seen).remove(chat_id);
+        lock(&shared.seen).remove(chat_id);
         shared.changed();
-        let kind = if chat_id > 0 { "dm" } else { "group" };
-        let name = seen.map(|group| group.title).unwrap_or_default();
-        shared
-            .open_chat(chat_id, kind, &name, shared.now())
-            .await
-            .map(drop)
+        Ok(())
     }
 
     /// Send a conversation's output to an enabled chat and that chat's
-    /// commands to the conversation, starting from now: what the agent said
-    /// before is not sent. In a group everyone sees the output.
+    /// commands to the conversation, starting from now: of what the agent said
+    /// before, only questions that still wait for an answer are sent. In a group everyone sees the output.
     pub async fn bind_chat(&self, chat_id: i64, owner: &str, conversation: &str) -> Result<()> {
         let shared = self.shared()?;
         let cursor = match shared.host.resolve(owner, conversation).await {
-            Resolved::Found(view) => Some(primed_cursor(
-                view.entries
-                    .iter()
-                    .filter(|entry| entry.role == "assistant")
-                    .map(|entry| (entry.id.as_str(), entry.kind.as_str())),
-            )),
+            Resolved::Found(view) => Some(primed_cursor_with_questions(view.entries.iter())),
             // Its transcript is out of sight, so the forwarder skips the
             // backlog when it first sees it.
             Resolved::Stopped => None,
@@ -577,20 +613,16 @@ impl Bot {
         if settings.bound_epoch(&key, owner, conversation).is_some() {
             return Ok(());
         }
-        match cursor {
+        let before = settings.get().clone();
+        let saved = match cursor {
             Some((entry, open)) => {
-                settings.set_binding_at(&key, conversation, owner, entry.as_deref(), open)?;
+                settings.set_binding_at(&key, conversation, owner, entry.as_deref(), open)
             }
-            None => {
-                settings.clear_binding(&key)?;
-                settings.update(|doc| {
-                    if let Some(chat) = doc.chats.get_mut(&key) {
-                        chat.owner = Some(owner.to_string());
-                        chat.conversation = Some(conversation.to_string());
-                    }
-                    true
-                })?;
-            }
+            None => settings.update(|doc| doc.bind_unprimed(chat_id, owner, conversation)),
+        };
+        if let Err(error) = saved {
+            settings.restore(before);
+            return Err(error);
         }
         drop(settings);
         shared.changed();
@@ -636,6 +668,26 @@ impl Drop for Bot {
             task.abort();
         }
     }
+}
+
+/// Whether this bot sent any of a question here.
+pub(crate) fn is_asked_by(bot_id: i64, question: &DeliveredQuestion) -> bool {
+    question.messages.iter().any(|key| is_key_of(bot_id, key))
+}
+
+fn user_info(allow: &BTreeMap<i64, AllowedUser>, id: i64) -> Option<AllowedUserInfo> {
+    allow.get(&id).map(|user| AllowedUserInfo {
+        id,
+        label: user.label.clone(),
+        added: user.added,
+    })
+}
+
+fn settings_error(settings: &mut SettingsStore) -> Option<String> {
+    settings
+        .unreadable()
+        .filter(|unreadable| unreadable.age() >= UNREADABLE_GRACE)
+        .map(|unreadable| unreadable.error.clone())
 }
 
 fn system_clock() -> Clock {
@@ -743,16 +795,39 @@ impl Runner {
             if adopt {
                 doc.bot_id = Some(me.id);
             }
-            adopt
+            // What another bot asked was not seen here, and would hide that
+            // this bot has yet to ask it.
+            let mut forgot = false;
+            for chat in doc.chats.values_mut() {
+                let count = chat.questions.len();
+                chat.questions
+                    .retain(|question| is_asked_by(me.id, question));
+                forgot |= chat.questions.len() != count;
+            }
+            adopt || forgot
         });
         if let Err(error) = saved {
             eprintln!("mobile-chat: telegram settings: {error:#}");
         }
+        let settings_error = self.shared.settings_error().await;
         Status::Connected {
             bot_id: me.id,
             username: me.username.clone(),
             previous_bot_id,
+            settings_error,
         }
+    }
+
+    /// Show in the status whether the settings can be read.
+    async fn check_settings(&self) {
+        let error = self.shared.settings_error().await;
+        self.status.send_if_modified(|status| match status {
+            Status::Connected { settings_error, .. } if *settings_error != error => {
+                *settings_error = error;
+                true
+            }
+            _ => false,
+        });
     }
 
     async fn serve(&self, me: BotIdentity, stop: &mut watch::Receiver<bool>) {
@@ -787,24 +862,30 @@ impl Runner {
         *lock(&self.me) = Some(me.clone());
         self.status.send_replace(self.connected(&me).await);
 
-        let recovery = config.poll.wait + config.poll.retry_max + RECOVERY_MARGIN;
-        let mut recovered_at: Option<Instant> = None;
+        let mut healthy = poller.healthy();
+        let mut failing = false;
+        let mut check = tokio::time::interval(SETTINGS_CHECK_INTERVAL);
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let received = tokio::select! {
                 biased;
                 () = stopped(stop) => return,
+                // Before `recv`, which a busy chat could keep ready.
+                _ = check.tick() => {
+                    self.check_settings().await;
+                    continue;
+                }
                 received = poller.recv() => received,
-                () = tokio::time::sleep_until(recovered_at.unwrap_or_else(Instant::now)),
-                    if recovered_at.is_some() =>
-                {
-                    recovered_at = None;
+                // After `recv`, so that a failure still queued is shown first.
+                true = async { healthy.wait_for(|healthy| *healthy).await.is_ok() }, if failing => {
+                    failing = false;
                     self.status.send_replace(self.connected(&me).await);
                     continue;
                 }
             };
             match received {
                 Some(Ok(update)) => {
-                    if recovered_at.take().is_some() {
+                    if std::mem::take(&mut failing) {
                         self.status.send_replace(self.connected(&me).await);
                     }
                     let update_id = update.update_id;
@@ -838,7 +919,7 @@ impl Runner {
                     if error == ApiError::Unauthorized {
                         return;
                     }
-                    recovered_at = Some(Instant::now() + recovery);
+                    failing = true;
                 }
                 None => return,
             }
