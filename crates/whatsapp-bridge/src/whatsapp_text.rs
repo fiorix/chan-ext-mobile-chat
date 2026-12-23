@@ -11,10 +11,14 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 /// Maximum characters per outbound message.
 pub const CHUNK_MAX_CHARS: usize = 3500;
 
+/// Deeper list items are indented like this many levels. Without a cap, the
+/// indent alone makes output quadratic in the nesting depth.
+const INDENT_DEPTH_MAX: usize = 8;
+
 /// Render Markdown to WhatsApp's formatting flavour: `**bold**` becomes
 /// `*bold*`, `*italic*` becomes `_italic_`, `~~strike~~` becomes `~strike~`,
 /// code becomes triple backticks, headings become a bold line, list items are
-/// prefixed with `- ` nested two spaces per level, links become
+/// prefixed with `- ` nested two spaces per level up to eight, links become
 /// `text (url)`, images become `[image: alt] (url)`, and tables become a
 /// preformatted block. Paragraphs are separated by a blank line; a soft break
 /// becomes a newline.
@@ -292,8 +296,8 @@ impl Renderer {
                 if !self.out.is_empty() && !self.out.ends_with('\n') {
                     self.out.push('\n');
                 }
-                self.out
-                    .push_str(&"  ".repeat(self.list_depth.saturating_sub(1)));
+                let indent = self.list_depth.saturating_sub(1).min(INDENT_DEPTH_MAX);
+                self.out.push_str(&"  ".repeat(indent));
                 self.out.push_str("- ");
             }
             Event::End(TagEnd::Item) => self.pending = 1,
@@ -471,6 +475,18 @@ mod tests {
             render(markdown),
             "- top\n  - child\n    - grandchild\n- second"
         );
+    }
+
+    #[test]
+    fn list_indent_stops_growing_with_depth() {
+        let out = render(&("- ".repeat(2000) + "x"));
+        assert!(out.len() < 2000 * 20, "{}", out.len());
+        // Nine levels, the deepest that is indented in full.
+        let nested: Vec<String> = (0..11).map(|n| "  ".repeat(n) + "- x").collect();
+        let shown: Vec<String> = (0..11_usize)
+            .map(|n| "  ".repeat(n.min(8)) + "- x")
+            .collect();
+        assert_eq!(render(&nested.join("\n")), shown.join("\n"));
     }
 
     #[test]
